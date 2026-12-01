@@ -96,6 +96,46 @@ class SceneDirectionTests(unittest.TestCase):
         self.assertEqual(result["status"], "rejected")
         self.assertIsNone(result["geometry"])
 
+    def test_exposes_admissible_alternatives_without_accepting_a_competing_frame(self):
+        image = np.full((720, 960, 3), 44, dtype=np.uint8)
+        # Two pitched camera frames share the four horizontal lines but
+        # explain different remaining segments with similar support.
+        lines = (
+            ((564, 599), (414, 599)), ((281, 598), (131, 598)), ((410, 319), (260, 319)),
+            ((807, 312), (658, 312)), ((519, 177), (517, 45)), ((680, 455), (670, 309)),
+            ((345, 591), (352, 438)), ((343, 354), (311, 312)), ((225, 330), (166, 283)),
+            ((273, 262), (225, 199)), ((675, 318), (671, 171)), ((468, 692), (469, 539)),
+            ((839, 555), (832, 404)), ((509, 259), (516, 220)), ((244, 591), (188, 631)),
+            ((491, 182), (494, 125)),
+        )
+        for start, end in lines:
+            cv2.line(image, start, end, (225, 225, 225), 1, cv2.LINE_AA)
+
+        baseline = estimate_scene_directions(image)
+        inspected = estimate_scene_directions(image, include_competing_frames=True)
+
+        self.assertEqual(baseline["status"], "rejected")
+        self.assertIsNone(baseline["geometry"])
+        alternatives = inspected.pop("competing_frames")
+        self.assertEqual(inspected, baseline)
+        self.assertGreaterEqual(len(alternatives), 2)
+        strengths = [item["diagnostics"]["frame_strength"] for item in alternatives]
+        self.assertEqual(strengths, sorted(strengths, reverse=True))
+        for item in alternatives:
+            self.assertEqual(set(item["geometry"]["vanishing_points"]), {"v", "h1", "h2"})
+            self.assertTrue(all(len(group) >= 3 for group in item["line_groups"].values()))
+            self.assertEqual(item["diagnostics"]["unexplained_direction_line_count"], 0)
+        json.dumps(alternatives, allow_nan=False)
+
+    def test_opt_in_does_not_expose_frames_without_genuine_competition(self):
+        image, _, _ = manhattan_photo()
+        unambiguous = estimate_scene_directions(image, include_competing_frames=True)
+        too_few_lines = estimate_scene_directions(np.zeros_like(image), include_competing_frames=True)
+
+        self.assertEqual(unambiguous["status"], "ok")
+        self.assertEqual(unambiguous["competing_frames"], [])
+        self.assertEqual(too_few_lines["competing_frames"], [])
+
     def test_collinear_fragments_do_not_count_as_independent_verticals(self):
         image, _, _ = manhattan_photo(yaw=0, pitch=0, roll=0, include=(0, 2))
         for top in (140, 290, 438):

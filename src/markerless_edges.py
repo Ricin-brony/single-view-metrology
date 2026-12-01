@@ -46,10 +46,13 @@ def _sample(mask, points):
     return valid & mask[y.clip(0, height - 1), x.clip(0, width - 1)].astype(bool)
 
 
-def _detect_segments(gray, minimum_length, *, downsample=False):
+def _detect_segments(gray, minimum_length, *, sampling_step=1):
     height, width = gray.shape
-    sampled = cv2.resize(gray, ((width + 1) // 2, (height + 1) // 2),
-                         interpolation=cv2.INTER_AREA) if downsample else gray
+    if sampling_step == 1:
+        sampled = gray
+    else:
+        size = (ceil(width / sampling_step), ceil(height / sampling_step))
+        sampled = cv2.resize(gray, size, interpolation=cv2.INTER_AREA)
     if min(sampled.shape) < 8:
         return []
     detected, *_ = cv2.createLineSegmentDetector(cv2.LSD_REFINE_STD).detect(sampled)
@@ -508,7 +511,7 @@ def _line_candidates(axes, segments, gradient, foreground, near_boundary, near_f
 
 
 def _recover_lines(gray, segments, foreground, near_boundary, near_foreground, origin, tolerance, minimum_arm, height):
-    coarse = _detect_segments(gray, minimum_arm, downsample=True)
+    coarse = _detect_segments(gray, minimum_arm, sampling_step=2)
     detected = segments + coarse
     gradient = _image_gradient(gray, float(np.clip(0.003 * height, 1.45, 2.5)))
     contour_candidates = _contour_edges(gradient, foreground, near_boundary, detected, origin,
@@ -656,11 +659,27 @@ def _reconcile_overlapping_corners(candidates, segments, gradient, foreground, n
     return corrected, ambiguous
 
 
+def _observed_arm_gap(arm, gap, gradient, tolerance):
+    """Check the part missed by the segment detector separately from the full trace."""
+    normal = np.array((-arm.direction[1], arm.direction[0]))
+    samples = arm.points(np.linspace(0.18, 0.93, 16) * gap)
+    radius = max(2, ceil(0.45 * tolerance))
+    offsets = np.arange(-radius, radius + 1)
+    points = samples[:, None, :] + offsets[None, :, None] * normal
+    x, y = np.rint(points).astype(int).transpose(2, 0, 1)
+    height, width = gradient.shape[:2]
+    valid = (0 <= x) & (x < width) & (0 <= y) & (y < height)
+    response = gradient[y.clip(0, height - 1), x.clip(0, width - 1)] @ normal
+    return any(np.any(np.mean(valid & (sign * response >= 2.5), axis=0) >= 0.80) for sign in (-1, 1))
+
+
 def _connected_boundary_arms(axis, endpoint, segments, gradient, foreground, near_boundary, near_foreground,
-                             tolerance, minimum_arm, *, is_top):
+                             tolerance, minimum_arm, *, is_top, observe_top_gap=False):
     inward = axis.direction if is_top else -axis.direction
     direct_gap = 2.5 * tolerance
     maximum_gap = max(direct_gap, 0.065 * axis.length) if is_top else direct_gap
+    if observe_top_gap:
+        maximum_gap = max(direct_gap, 0.18 * axis.length)
     for segment in segments:
         cross = _cross(axis.direction, segment.direction)
         if abs(cross) < 0.55 or segment.length < 1.5 * minimum_arm:
@@ -674,11 +693,17 @@ def _connected_boundary_arms(axis, endpoint, segments, gradient, foreground, nea
         reach, far = max(((position, segment.start), (segment.length - position, segment.end)), key=lambda arm: arm[0])
         if reach < 1.5 * minimum_arm:
             continue
-        if max(0, reach - segment.length) > direct_gap:
+        gap = max(0, reach - segment.length)
+        if observe_top_gap and (segment.length < max(2 * minimum_arm, 0.12 * axis.length)
+                                or gap > 0.25 * segment.length):
+            continue
+        if gap > (0.45 * tolerance if observe_top_gap else direct_gap):
             traced = _contrast_edge(_Segment(point, far), gradient, foreground, near_foreground, tolerance)
             if traced is None or abs(_cross(endpoint - traced[0].start, traced[0].direction)) > tolerance:
                 continue
             segment = traced[0]
+            if observe_top_gap and not _observed_arm_gap(segment, gap, gradient, tolerance):
+                continue
             far = segment.end
         away = (far - point) / np.linalg.norm(far - point)
         samples = point + np.linspace(0.35, 0.92, 12)[:, None] * min(reach, 4 * minimum_arm) * away
@@ -695,7 +720,7 @@ def _connected_boundary_arms(axis, endpoint, segments, gradient, foreground, nea
 
 
 def _record_boundary_arms(candidate, segments, gradient, foreground, near_boundary, near_foreground, origin,
-                          tolerance, minimum_arm):
+                          tolerance, minimum_arm, coarse_segments, coarse_gradient):
     evidence = candidate["evidence"]
     axis = _Segment(np.asarray(candidate["top"]) - origin, np.asarray(candidate["base"]) - origin)
     for side, endpoint in (("top", axis.start), ("base", axis.end)):
@@ -713,6 +738,20 @@ def _record_boundary_arms(candidate, segments, gradient, foreground, near_bounda
                 arms.append(_segment_coordinates(arm, origin))
                 if len(arms) == 4:
                     break
+            longest_arm = max(np.linalg.norm(np.subtract(points[1], points[0])) for points in arms)
+            if (side == "top" and coarse_segments and longest_arm < 0.30 * axis.length
+                    and _sample(near_boundary, endpoint[None, :])[0]):
+                observed = _connected_boundary_arms(
+                    axis, endpoint, coarse_segments, coarse_gradient, foreground, near_boundary, near_foreground,
+                    tolerance, minimum_arm, is_top=True, observe_top_gap=True,
+                )
+                for arm in sorted(observed, key=lambda segment: -segment.length):
+                    if any(abs(_cross(direction, arm.direction)) < 0.04 for direction in directions):
+                        continue
+                    directions.append(arm.direction)
+                    arms.append(_segment_coordinates(arm, origin))
+                    if len(arms) >= 6:
+                        break
         evidence[f"{side}_boundary_segments"] = arms
 
 
@@ -787,13 +826,19 @@ def locate_measurement_edges(image: NDArray[np.uint8], mask: NDArray[np.bool_]) 
     candidates.sort(key=lambda candidate: (-candidate["score"], candidate["base"], candidate["top"]))
     distinct = []
     points = []
+    coarse_segments = []
+    coarse_gradient = gradient
+    if min(gray.shape) >= 480 and any("second_top_boundary_segment" not in c["evidence"] for c in candidates):
+        coarse_segments = _detect_segments(gray, 2 * minimum_arm, sampling_step=4)
+        if coarse_segments:
+            coarse_gradient = _image_gradient(gray, 2.5)
     separation = max(2, 0.30 * tolerance)
     for candidate in candidates:
         pair = np.array((candidate["top"], candidate["base"]))
         if any(np.max(np.linalg.norm(previous - pair, axis=1)) <= separation for previous in points):
             continue
         _record_boundary_arms(candidate, segments, gradient, foreground, near_boundary, near_foreground,
-                              origin, tolerance, minimum_arm)
+                              origin, tolerance, minimum_arm, coarse_segments, coarse_gradient)
         distinct.append(candidate)
         points.append(pair)
     return {

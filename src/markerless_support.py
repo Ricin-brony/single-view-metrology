@@ -458,12 +458,18 @@ def find_rectangular_support_candidates(
     observation: MarkerlessObservation,
     edge_observations: Mapping[str, Mapping],
     backend: MarkerlessBackend | None,
+    *,
+    audit: dict | None = None,
 ) -> list[dict]:
     """Propose in-memory masks for board or tabletop perimeter analysis.
 
     Each mask is one visible component with directly witnessed contact beside
     both roles. The perimeter shape and scene geometry still need validation.
+    The optional audit distinguishes a complete search from unevaluated alternatives.
     """
+    unchecked = []
+    if audit is not None:
+        audit.update(complete=False, unchecked=unchecked)
     masks, failure = _support_inputs(image, observation, edge_observations)
     if failure or backend is None:
         return []
@@ -479,13 +485,19 @@ def find_rectangular_support_candidates(
         try:
             _, plausible = _surface_detections(image, backend, query, kind, eligible, pad)
         except (RuntimeError, ValueError):
+            unchecked.append({"query": query, "reason": "detection_failed"})
             continue
         if len(plausible) > _MAX_RAISED_CANDIDATES:
+            unchecked.append({"query": query, "reason": "too_many_candidates"})
             continue
         for index, detection in plausible:
             result, mask = _assess_surface(image, backend, query, kind, detection, masks, eligible, None, pad)
+            if result["reason"].startswith("support_backend_") or result["reason"] == "invalid_surface_mask":
+                unchecked.append({"query": query, "candidate_index": index, "reason": result["reason"]})
             if result["status"] == "ok" and not any(_same_support(mask, prior["mask"]) for prior in proposals):
                 proposals.append({"query": query, "support_type": kind, "candidate_index": index, "mask": mask})
+    if audit is not None:
+        audit["complete"] = not unchecked
     return proposals
 
 

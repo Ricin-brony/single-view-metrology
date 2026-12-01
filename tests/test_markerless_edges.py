@@ -5,7 +5,7 @@ from unittest.mock import patch
 import cv2
 import numpy as np
 
-from src.markerless_edges import locate_measurement_edges
+from src.markerless_edges import _connected_boundary_arms, _image_gradient, _Segment, locate_measurement_edges
 
 
 def polygon_scene(points):
@@ -193,6 +193,30 @@ class MeasurementEdgeTests(unittest.TestCase):
                             for arm in evidence["base_boundary_segments"][1:]))
         self.assertEqual(evidence["top_boundary_segments"][:2],
                          [evidence["top_boundary_segment"], evidence["second_top_boundary_segment"]])
+
+    def test_a_coarse_top_arm_can_bridge_only_observed_image_contrast(self):
+        mask = np.zeros((760, 1000), dtype=np.uint8)
+        cv2.fillConvexPoly(mask, np.array(((180, 155), (782, 150), (950, 200), (890, 710), (200, 732))), 1)
+        axis = _Segment(np.array((950, 200)), np.array((890, 710)))
+        arm = _Segment(np.array((320, 175)), np.array((867, 197)))
+        y, x = np.indices(mask.shape)
+        upper = (y <= 200 + (x - 950) * 25 / 630) & (mask != 0)
+        normal = np.full(mask.shape, 205, dtype=np.uint8)
+        normal[mask != 0] = 87
+        normal[upper] = 154
+
+        for gap_visible in (True, False):
+            with self.subTest(gap_visible=gap_visible):
+                gray = normal.copy()
+                if not gap_visible:
+                    gray[upper & (x >= 867)] = 87
+                candidates = list(_connected_boundary_arms(
+                    axis, axis.start, (arm,), _image_gradient(gray, 2.5), mask, mask, mask,
+                    16, 30, is_top=True, observe_top_gap=True,
+                ))
+                self.assertEqual(bool(candidates), gap_visible)
+                if candidates:
+                    self.assertGreater(candidates[0].length, arm.length)
 
     def test_an_interior_crease_with_one_top_arm_lacks_a_complete_corner(self):
         image, mask = interior_crease_scene(left_top_contrast=False)

@@ -207,6 +207,23 @@ class MeasurementPairTests(unittest.TestCase):
 
         self.assertEqual(candidates, [])
 
+    def test_proposal_audit_reports_an_unevaluated_tabletop(self):
+        class UnavailableTabletop(SurfaceBackend):
+            def detect(self, image, descriptions):
+                if "tabletop" in descriptions.values():
+                    raise BackendUnavailableError("Could not evaluate tabletop")
+                return super().detect(image, descriptions)
+
+        surfaces = self.rigid_surface("white board", "white board")
+        audit = {}
+        candidates = find_rectangular_support_candidates(
+            self.image, self.observation, self.edges, UnavailableTabletop(surfaces), audit=audit,
+        )
+
+        self.assertEqual(len(candidates), 1)
+        self.assertFalse(audit["complete"])
+        self.assertEqual(audit["unchecked"], [{"query": "tabletop", "reason": "detection_failed"}])
+
     def test_final_check_can_require_previously_used_support_component(self):
         surfaces = self.rigid_surface("white board", "white board")
         first, mask = surfaces["white board"]

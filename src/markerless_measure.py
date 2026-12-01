@@ -24,6 +24,66 @@ _CAPTURE_SUGGESTIONS = {
     "height": "Retake so the tops and feet separate clearly in the image, with both feet away from the horizon.",
 }
 
+_MAX_COMPETING_HEIGHT_SPREAD = 0.025
+
+
+class _SupportObservations:
+    """Reuse the detector boxes and masks while comparing fits on one image."""
+
+    def __init__(self, backend):
+        self.backend = backend
+        self.detections = {}
+        self.masks = {}
+
+    def detect(self, image, descriptions):
+        key = tuple(descriptions.items())
+        if key not in self.detections:
+            self.detections[key] = self.backend.detect(image, descriptions)
+        return self.detections[key]
+
+    def segment(self, image, box):
+        if box not in self.masks:
+            self.masks[box] = self.backend.segment(image, box)
+        return self.masks[box]
+
+
+def _measure_height(geometry, objects, reference_height_m):
+    return estimate_height(
+        geometry["vanishing_points"]["v"], geometry["ground_vanishing_line"],
+        (*objects["reference"], reference_height_m), objects["target"],
+    )
+
+
+def _check_competing_measurements(frames, image, observation, edges, backend, surface, reference_height_m, audit):
+    heights = []
+    chosen = None
+    audit.update(status="rejected", hypothesis_count=len(frames))
+    for frame in frames:
+        contacts = select_measurement_pair(image, observation, edges, frame["geometry"], backend,
+                                           required_surface=surface)
+        if contacts["status"] != "ok":
+            audit["reason"] = contacts["reason"]
+            return None
+        if chosen is None:
+            chosen = contacts
+        elif contacts["objects"] != chosen["objects"]:
+            audit["reason"] = "different_endpoints"
+            return None
+        try:
+            height = _measure_height(frame["geometry"], contacts["objects"], reference_height_m)
+        except ValueError:
+            audit["reason"] = "unstable_height"
+            return None
+        heights.append(height)
+    lower, upper = min(heights), max(heights)
+    spread = (upper - lower) / heights[0]
+    audit.update(height_range_m=[lower, upper], relative_spread=spread)
+    if spread > _MAX_COMPETING_HEIGHT_SPREAD:
+        audit["reason"] = "height_spread_exceeds_limit"
+        return None
+    audit.update(status="ok", reason="same_endpoints_and_support")
+    return frames[0], chosen
+
 
 def _suggestion(record):
     if record["stage"] == "objects":
@@ -87,11 +147,16 @@ def _solve(image, record, reference_description, target_description, reference_h
         [[candidate["base"], candidate["top"]] for candidate in edges[role]["candidates"]]
         for role in ROLES
     ]
-    directions = estimate_scene_directions(image, required_axis_groups=axis_groups)
+    directions = estimate_scene_directions(image, required_axis_groups=axis_groups, include_competing_frames=True)
     required_surface = None
+    contacts = None
     if directions["status"] != "ok":
+        alternatives = directions.get("competing_frames", ())
+        support_backend = _SupportObservations(backend) if alternatives else backend
+        surface_search = {} if alternatives else None
+        surfaces = find_rectangular_support_candidates(image, observation, edges, support_backend, audit=surface_search)
         board_frames = []
-        for surface in find_rectangular_support_candidates(image, observation, edges, backend):
+        for surface in surfaces:
             outline = estimate_rectangular_support_horizon(image, surface["mask"])
             record["support_horizon_checks"].append({
                 "query": surface["query"], "candidate_index": surface["candidate_index"], **outline,
@@ -104,6 +169,16 @@ def _solve(image, record, reference_description, target_description, reference_h
                 image, excluded_axes=outline["perimeter_lines"], required_axis_groups=axis_groups,
                 required_horizon=outline["ground_vanishing_line"],
             )
+        elif not board_frames and len(surfaces) == 1 and len(alternatives) > 1:
+            agreement = record["scene_measurement_agreement"] = {"support_search": surface_search}
+            if surface_search["complete"]:
+                checked = _check_competing_measurements(alternatives, image, observation, edges, support_backend,
+                                                        surfaces[0], reference_height_m, agreement)
+                if checked is not None:
+                    directions, contacts = checked
+                    directions = {**directions, "status": "ok"}
+            else:
+                agreement.update(status="rejected", reason="support_search_incomplete")
     record["scene_directions"] = directions["diagnostics"]
     record["line_groups"] = directions["line_groups"]
     record["geometry"] = directions["geometry"]
@@ -111,9 +186,10 @@ def _solve(image, record, reference_description, target_description, reference_h
         raise ValueError(f"Scene direction evidence is insufficient. {directions['reason']}")
 
     record["stage"] = "support"
-    contacts = select_measurement_pair(
-        image, observation, edges, record["geometry"], backend, required_surface=required_surface,
-    )
+    if contacts is None:
+        contacts = select_measurement_pair(
+            image, observation, edges, record["geometry"], backend, required_surface=required_surface,
+        )
     record["support"] = {
         "status": contacts["status"], "reason": contacts["reason"], "diagnostics": contacts["diagnostics"],
     }
@@ -122,11 +198,7 @@ def _solve(image, record, reference_description, target_description, reference_h
 
     record["stage"] = "height"
     record["objects"] = contacts["objects"]
-    geometry = record["geometry"]
-    return estimate_height(
-        geometry["vanishing_points"]["v"], geometry["ground_vanishing_line"],
-        (*record["objects"]["reference"], reference_height_m), record["objects"]["target"],
-    )
+    return _measure_height(record["geometry"], record["objects"], reference_height_m)
 
 
 def measure_markerless(
@@ -156,7 +228,7 @@ def measure_markerless(
         "reference": {"object_id": "reference", "description": reference_description, "height_m": height_input},
         "target": {"object_id": "target", "description": target_description},
         "interactions": 0, "role_observation": None, "edge_observations": {},
-        "scene_directions": None, "support_horizon_checks": [], "support": None,
+        "scene_directions": None, "support_horizon_checks": [], "scene_measurement_agreement": None, "support": None,
         "objects": {}, "line_groups": {}, "geometry": None,
     }
     image = None

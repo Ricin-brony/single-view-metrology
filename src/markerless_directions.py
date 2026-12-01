@@ -245,7 +245,7 @@ def _find_frame(groups, segments, data, role_axes, support_horizon):
             strength = count + 0.6 * extent - 10 * median_residual - 2 * mismatch
             frames.append((strength, refined, mismatch))
     if not frames:
-        return None, False, 0
+        return None, (), 0
     frames.sort(key=lambda frame: -frame[0])
     viable = []
     strongest_unexplained = 0
@@ -259,7 +259,7 @@ def _find_frame(groups, segments, data, role_axes, support_horizon):
         else:
             viable.append(candidate)
     if not viable:
-        return None, False, strongest_unexplained
+        return None, (), strongest_unexplained
     _, best, mismatch = viable[0]
     best_horizon = _unit_horizon(best)
     for _, alternate, _ in viable[1:]:
@@ -268,8 +268,8 @@ def _find_frame(groups, segments, data, role_axes, support_horizon):
         horizon_agreement = abs(best_horizon @ _unit_horizon(alternate))
         vertical_agreement = abs(best[2].point @ alternate[2].point)
         if min(horizon_agreement, vertical_agreement) < _COS_GEOMETRY_AGREEMENT:
-            return None, True, 0
-    return (best, mismatch), False, 0
+            return None, viable, 0
+    return (best, mismatch), (), 0
 
 
 def _unexplained_direction_count(frame, proposals, lengths):
@@ -283,7 +283,39 @@ def _unexplained_direction_count(frame, proposals, lengths):
                 if len(indices) >= minimum_count and np.sum(lengths[indices]) >= minimum_length), default=0)
 
 
-def estimate_scene_directions(image, excluded_axes=(), exclusion_masks=(), *, required_axis_groups=(), required_horizon=None):
+def _describe_frame(frame, orthogonality_error, pixels, image_shape, normalized_axes, support_horizon, diagnostics):
+    height, width = image_shape[:2]
+    scale = max(height, width)
+    center = np.array((width / 2, height / 2))
+    points = {}
+    line_groups = {}
+    details = dict(diagnostics, line_counts={}, angular_residuals_deg={})
+    for label, group in zip(_LABELS, frame):
+        point = np.r_[group.point[:2] * scale + center * group.point[2], group.point[2]]
+        points[label] = point / np.linalg.norm(point)
+        line_groups[label] = pixels[group.indices].tolist()
+        details["line_counts"][label] = len(group.indices)
+        details["angular_residuals_deg"][label] = np.degrees(np.arcsin(group.sine_residuals[group.indices])).tolist()
+    details["max_orthogonality_error_deg"] = math.degrees(math.asin(orthogonality_error))
+    details["role_vertical_residuals_deg"] = [math.degrees(math.asin(error))
+                                                for error in _role_vertical_residuals(frame[2].point, normalized_axes)]
+    if support_horizon is not None:
+        agreement = np.clip(abs(_unit_horizon(frame) @ support_horizon), 0, 1)
+        details["support_horizon_error_deg"] = math.degrees(math.acos(agreement))
+    focal, raw_dot = focal_length_check(points["h1"], points["h2"], image_shape)
+    geometry = {
+        "vanishing_points": {label: point.tolist() for label, point in points.items()},
+        "ground_vanishing_line": ground_vanishing_line(points["h1"], points["h2"]).tolist(),
+        "line_inliers": {label: [True] * len(lines) for label, lines in line_groups.items()},
+        "focal_length_check": {"focal_length_px": focal, "raw_dot_product": raw_dot},
+    }
+    return {"geometry": geometry, "line_groups": line_groups, "diagnostics": details}
+
+
+def estimate_scene_directions(
+    image, excluded_axes=(), exclusion_masks=(), *, required_axis_groups=(), required_horizon=None,
+    include_competing_frames=False,
+):
     """Estimate two ground directions and an upright direction from a BGR photo.
 
     Excluded axes are pixel endpoint pairs and masks are full-image boolean
@@ -295,11 +327,15 @@ def estimate_scene_directions(image, excluded_axes=(), exclusion_masks=(), *, re
     pixel coordinates. It does not supply line measurements.
     Each reported line is an actual image segment, with collinear fragments
     counted once. Directions alone cannot establish object floor contact.
+    Opting into competing frames exposes the distinct admissible hypotheses
+    in support order only on a competition rejection. The rejection remains.
     """
     diagnostics = {"detected_line_count": 0, "excluded_line_count": 0, "independent_line_count": 0,
                    "line_counts": dict.fromkeys(_LABELS, 0), "angular_residuals_deg": {}}
     result = {"status": "rejected", "reason": None, "line_groups": {label: [] for label in _LABELS},
               "geometry": None, "diagnostics": diagnostics}
+    if include_competing_frames:
+        result["competing_frames"] = []
     if (not isinstance(image, np.ndarray) or image.ndim != 3 or image.shape[2] != 3
             or image.dtype != np.uint8 or min(image.shape[:2]) < 8):
         return dict(result, reason="Provide a uint8 BGR scene photo.")
@@ -342,6 +378,17 @@ def estimate_scene_directions(image, excluded_axes=(), exclusion_masks=(), *, re
     if unexplained:
         return dict(result, reason="A separate strongly supported direction is unexplained by the proposed scene frame.")
     if selected is None:
+        if include_competing_frames and competing:
+            seen = set()
+            for strength, frame, mismatch in competing:
+                horizontal = sorted(tuple(group.indices) for group in frame[:2])
+                key = (*horizontal, tuple(frame[2].indices))
+                if key in seen:
+                    continue
+                seen.add(key)
+                proposal = _describe_frame(frame, mismatch, pixels, image.shape, normalized_axes, support_horizon, diagnostics)
+                proposal["diagnostics"]["frame_strength"] = float(strength)
+                result["competing_frames"].append(proposal)
         reason = ("Competing scene frames have similar line support." if competing else
                   "Could not corroborate two orthogonal ground directions and one upright direction with scene lines.")
         if role_axes and not competing:
@@ -350,28 +397,10 @@ def estimate_scene_directions(image, excluded_axes=(), exclusion_masks=(), *, re
             reason += " A frame must also agree with the observed support horizon."
         return dict(result, reason=reason)
     frame, orthogonality_error = selected
-
-    points = {}
-    for label, group in zip(_LABELS, frame):
-        point = np.r_[group.point[:2] * scale + center * group.point[2], group.point[2]]
-        points[label] = point / np.linalg.norm(point)
-        result["line_groups"][label] = pixels[group.indices].tolist()
-        diagnostics["line_counts"][label] = len(group.indices)
-        diagnostics["angular_residuals_deg"][label] = np.degrees(np.arcsin(group.sine_residuals[group.indices])).tolist()
-    diagnostics["max_orthogonality_error_deg"] = math.degrees(math.asin(orthogonality_error))
-    diagnostics["role_vertical_residuals_deg"] = [math.degrees(math.asin(error))
-                                                   for error in _role_vertical_residuals(frame[2].point, normalized_axes)]
-    if support_horizon is not None:
-        agreement = np.clip(abs(_unit_horizon(frame) @ support_horizon), 0, 1)
-        diagnostics["support_horizon_error_deg"] = math.degrees(math.acos(agreement))
-    focal, raw_dot = focal_length_check(points["h1"], points["h2"], image.shape)
-    result["geometry"] = {
-        "vanishing_points": {label: point.tolist() for label, point in points.items()},
-        "ground_vanishing_line": ground_vanishing_line(points["h1"], points["h2"]).tolist(),
-        "line_inliers": {label: [True] * len(lines) for label, lines in result["line_groups"].items()},
-        "focal_length_check": {"focal_length_px": focal, "raw_dot_product": raw_dot},
-    }
-    return dict(result, status="ok", reason="Independent scene lines corroborate three vanishing directions.")
+    evidence = _describe_frame(
+        frame, orthogonality_error, pixels, image.shape, normalized_axes, support_horizon, diagnostics,
+    )
+    return dict(result, **evidence, status="ok", reason="Independent scene lines corroborate three vanishing directions.")
 
 
 def _mask_samples(mask, points, scale):

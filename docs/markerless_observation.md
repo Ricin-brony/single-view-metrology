@@ -61,6 +61,14 @@ Ten real negative runs returned no height. They covered missing or ambiguous des
 
 An isolated calibration probe used approximate manual endpoints and the EXIF focal-length tag to check scene-direction hypotheses. Take 11 remained unresolved with that prior. GeoCalib was reviewed as a source of independent focal-length and gravity evidence. The local checkpoint download did not complete, so there is no GeoCalib inference result for this cohort. [GeoCalib paper](https://www.ecva.net/papers/eccv_2024/papers_ECCV/html/5636_ECCV_2024_paper.php) · [Official GeoCalib implementation](https://github.com/cvg/GeoCalib)
 
+### Geometry close-out
+
+The same nine fully marker-free development photos yielded seven heights. Take 06 gained a longer observed front rim connected to the same measured upright. Take 03 still has an occlusion ambiguity at the corner, and take 07 lacks a verified foot for its shorter box.
+
+If scene fits compete and a full rectangular perimeter cannot arbitrate, the measurement can compare the retained fits. It requires a completed search with one rectangular support proposal, the same verified support and image endpoints in every fit, and a full height range no wider than 2.5% of the selected estimate. `run.json` records this check in `scene_measurement_agreement`. The result and manual replay use the highest-ranked scene fit. Take 11 produced 30.49 cm, with ten fits spanning 30.25–30.83 cm. The range describes variation across those fits.
+
+All previously accepted marker-free cases retained their heights. Take 05 also yielded a height and has a spare marker board in the background. All ten real negative runs still returned no height. The retained development scenes can be replayed before independent evaluation on new objects and scenes.
+
 ## Inspect one photo
 
 Run from the repository root. Replace the photo, descriptions, and known reference height with values for your scene. Short English descriptions are a starting point for the selected detector. Look at the mask overlay to verify each match.

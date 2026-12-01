@@ -12,6 +12,7 @@ import numpy as np
 from src.markerless import Detection
 from src.markerless_measure import measure_markerless
 from src.metrology import main, measure_scene
+from src.results import _overlay
 from test_markerless_directions import manhattan_photo
 
 
@@ -140,6 +141,56 @@ class MarkerlessMeasurementTests(unittest.TestCase):
         self.assertIn("same flat surface", result["suggestion"])
         self.assertFalse(self.replay.exists())
 
+    def test_competing_scene_fits_must_agree_on_support_endpoints_and_height(self):
+        reference, target = self.points.values()
+        target[:] = [[370, 360], [370, 325]]
+        self.edges[1]["candidates"][0] = dict(zip(("base", "top"), target, strict=True))
+        proposal = {"query": "white board", "support_type": "board", "candidate_index": 0,
+                    "mask": np.ones((480, 640), dtype=bool)}
+        contacts = {"status": "ok", "reason": "observed_common_board", "objects": self.points,
+                    "diagnostics": {"support_type": "board"}}
+
+        for horizon_y, alternative_contact, expected, checked_all_supports in (
+            (244, contacts, "ok", True),
+            (315, contacts, "rejected", True),
+            (244, {"status": "rejected", "reason": "uncertain_common_support"}, "rejected", True),
+            (244, {**contacts, "objects": {"reference": reference, "target": [[371, 360], [371, 325]]}},
+             "rejected", True),
+            (244, contacts, "rejected", False),
+        ):
+            with self.subTest(horizon_y=horizon_y, expected=expected, checked_all_supports=checked_all_supports):
+                geometry = {**self.directions["geometry"], "ground_vanishing_line": [0, -1, horizon_y]}
+                alternate = {**self.directions, "geometry": geometry}
+                competing = {"status": "rejected", "reason": "Competing scene frames have similar line support.",
+                             "diagnostics": {}, "geometry": None, "line_groups": {},
+                             "competing_frames": [self.directions, alternate]}
+
+                def find_surfaces(*args, audit=None):
+                    if audit is not None:
+                        audit["complete"] = checked_all_supports
+                    return [proposal]
+
+                with (
+                    patch("src.markerless_measure.locate_measurement_edges", side_effect=self.edges),
+                    patch("src.markerless_measure.estimate_scene_directions", return_value=competing),
+                    patch("src.markerless_measure.find_rectangular_support_candidates", side_effect=find_surfaces),
+                    patch("src.markerless_measure.estimate_rectangular_support_horizon", return_value={"status": "rejected"}),
+                    patch("src.markerless_measure.select_measurement_pair",
+                          side_effect=[contacts, alternative_contact]) as support_check,
+                ):
+                    result = measure_markerless(self.image, "cabinet", "crate", 0.2, self.output, DetectedObjects())
+                self.assertEqual(result["status"], expected)
+                self.assertEqual(support_check.call_count, 2 if checked_all_supports else 0)
+                for call in support_check.call_args_list:
+                    self.assertIs(call.kwargs["required_surface"], proposal)
+                agreement = result["scene_measurement_agreement"]
+                self.assertEqual(agreement["status"], expected)
+                if expected == "ok":
+                    self.assertAlmostEqual(result["measurements"][0]["height_m"], 0.35 * 100 / 120)
+                    self.assertLess(agreement["relative_spread"], 0.025)
+                else:
+                    self.assertIsNone(result["measurements"][0]["height_m"])
+
     def test_replay_preserves_a_direction_snapped_to_infinity(self):
         self.line_groups["v"][1][1][0] += 4
         self.points["target"] = [[430, 420], [430, 372]]
@@ -185,6 +236,18 @@ class MarkerlessMeasurementTests(unittest.TestCase):
             measure_markerless(self.image, "cabinet", "crate", 0.2, self.output, DetectedObjects(),
                                self.output / "overlay.png" / "replay")
         self.assertFalse(self.output.exists())
+
+    def test_markerless_label_near_photo_edge_stays_inside_the_image(self):
+        image = np.full((480, 640, 3), 245, dtype=np.uint8)
+        record = {"mode": "markerless", "status": "ok", "geometry": None, "line_groups": {},
+                  "reference": {"object_id": "reference", "height_m": 0.20}, "measurements": [],
+                  "objects": {"reference": [[602, 415], [625, 12]]}}
+        with patch("src.results._label") as label:
+            _overlay(image, record)
+        _, text, (x, y), _, scale = label.call_args_list[0].args
+        (width, height), _ = cv2.getTextSize(text, cv2.FONT_HERSHEY_SIMPLEX, 0.55 * scale, 3 * scale)
+        self.assertLess(x + width, image.shape[1])
+        self.assertGreater(y - height, 0)
 
     def test_projected_heights_with_finite_and_infinite_directions_and_swapped_depth(self):
         for angles in ((0, 0, 0), (16, 8, 2)):

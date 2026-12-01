@@ -102,7 +102,13 @@ def _overlay(image, record):
             cv2.circle(canvas, _pixel(point), 4 * scale, color, -1, cv2.LINE_AA)
         precision = 2 if markerless else 1
         text = f"{object_id} {display_height * 100:.{precision}f} cm" if display_height is not None else object_id
-        _label(canvas, text, (top[0] + 8 * scale, top[1] - 8 * scale), color, scale)
+        x, y = top[0] + 8 * scale, top[1] - 8 * scale
+        if markerless:
+            (text_width, text_height), _ = cv2.getTextSize(text, cv2.FONT_HERSHEY_SIMPLEX, 0.55 * scale, 3 * scale)
+            margin = 3 * scale
+            x = max(margin, min(x, canvas.shape[1] - text_width - margin))
+            y = max(text_height + margin, y)
+        _label(canvas, text, (x, y), color, scale)
 
     _label(canvas, f"{record['mode']}  {record['status']}", (12 * scale, 24 * scale), (245, 245, 245), scale)
     return canvas
