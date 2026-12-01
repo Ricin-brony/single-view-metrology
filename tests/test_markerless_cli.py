@@ -63,7 +63,13 @@ class MarkerlessCommandTests(unittest.TestCase):
         self.assertEqual(record["status"], "ok")
         self.assertEqual(record["backend"], ExampleBackend.metadata)
         self.assertEqual(record["detections"]["reference"][0]["box"], [1, 1, 5, 8])
+        self.assertEqual(record["role_selections"]["reference"]["selected_candidate_index"], 0)
+        self.assertEqual(record["role_selections"]["reference"]["detector_query"], "the wooden cabinet")
         self.assertEqual(record["source"]["width"], 14)
+        self.assertEqual(set(record["edge_observations"]), {"reference", "target"})
+        for edge in record["edge_observations"].values():
+            self.assertIsNone(edge["selected"])
+            self.assertTrue(edge["message"])
         for role in ("reference", "target"):
             path = self.output / record[role]["mask"]
             mask = cv2.imdecode(np.frombuffer(path.read_bytes(), dtype=np.uint8), cv2.IMREAD_GRAYSCALE)
@@ -77,7 +83,35 @@ class MarkerlessCommandTests(unittest.TestCase):
         self.assertEqual(record["status"], "backend_unavailable")
         self.assertIn("Missing local checkpoint.", record["message"])
         self.assertIsNone(record["reference"]["mask"])
+        self.assertEqual(record["edge_observations"], {})
         self.assertEqual(list(self.output.glob("*-mask.png")), [])
+
+    def test_serializes_each_visible_upright_edge_in_image_coordinates(self):
+        class RectangularObjects(ExampleBackend):
+            def detect(self, image, descriptions):
+                return {
+                    "reference": [Detection((24, 27, 91, 148), 0.8, "cabinet")],
+                    "target": [Detection((123, 21, 208, 141), 0.7, "box")],
+                }
+
+        backend = RectangularObjects()
+        image = np.full((180, 240, 3), 60, dtype=np.uint8)
+        for detections in backend.detect(image, {}).values():
+            image[backend.segment(image, detections[0].box)] = 220
+        self.image.write_bytes(cv2.imencode(".png", image)[1].tobytes())
+        code, record = self.run_command(backend)
+        self.assertEqual(code, 0)
+        for role, (left, top, right, bottom) in [
+            ("reference", (24, 27, 91, 148)),
+            ("target", (123, 21, 208, 141)),
+        ]:
+            result = record["edge_observations"][role]
+            self.assertEqual(result["status"], "ok")
+            candidate = result["selected"]
+            self.assertAlmostEqual(candidate["top"][1], top, delta=2)
+            self.assertAlmostEqual(candidate["base"][1], bottom, delta=2)
+            self.assertAlmostEqual(candidate["base"][0], candidate["top"][0], delta=2)
+            self.assertLess(min(abs(candidate["top"][0] - side) for side in (left, right)), 2)
 
     def test_rejects_output_path_that_would_overwrite_input_image(self):
         collision = self.output / "reference-mask.png"

@@ -6,12 +6,14 @@ from src.markerless import BackendUnavailableError, Detection, observe_markerles
 
 
 class FakeBackend:
-    def __init__(self, detections, masks):
+    def __init__(self, detections, masks, descriptions=None):
         self.detections = detections
         self.masks = masks
+        self.descriptions = descriptions or {"reference": "short box", "target": "tall cabinet"}
 
     def detect(self, image, descriptions):
-        assert descriptions == {"reference": "short box", "target": "tall cabinet"}
+        if descriptions != self.descriptions:
+            return {}
         return self.detections
 
     def segment(self, image, box):
@@ -34,6 +36,12 @@ class MarkerlessObservationTests(unittest.TestCase):
         backend = FakeBackend(self.detections, self.masks)
         return observe_markerless(self.image, " short box ", "tall cabinet", height, backend)
 
+    def observe_spatial(self, reference, target, reference_query, target_query):
+        backend = FakeBackend(
+            self.detections, self.masks, {"reference": reference_query, "target": target_query},
+        )
+        return observe_markerless(self.image, reference, target, 0.42, backend)
+
     def test_returns_pixel_observations_without_height_estimates(self):
         result = self.observe()
 
@@ -52,6 +60,124 @@ class MarkerlessObservationTests(unittest.TestCase):
         self.assertEqual(result.detections["reference"], (self.reference,))
         self.assertFalse(hasattr(result, "height_m"))
         self.assertFalse(hasattr(result.target, "height_m"))
+
+    def test_selects_same_phrase_by_side_despite_reversed_size_and_score(self):
+        candidates = [self.target, self.reference]
+        self.detections = {"reference": candidates, "target": candidates}
+
+        for reference, target, reference_index, target_index in (
+            ("left chair", "chair on the right", 1, 0),
+            ("rightmost chair", "leftmost chair", 0, 1),
+            ("画面左侧的 chair", "chair（右边）", 1, 0),
+            ("左边椅子", "右边的椅子", 1, 0),
+            ("椅子（右边）", "椅子在左侧", 0, 1),
+        ):
+            with self.subTest(reference=reference, target=target):
+                result = self.observe_spatial(reference, target, "chair", "chair")
+
+                self.assertEqual(result.status, "ok")
+                self.assertEqual(result.reference.description, reference)
+                self.assertEqual(result.target.description, target)
+                self.assertEqual(result.reference.detection, candidates[reference_index])
+                self.assertEqual(result.target.detection, candidates[target_index])
+                self.assertEqual(result.detections["reference"], tuple(candidates))
+                self.assertEqual(result.role_selections["reference"].detector_query, "chair")
+                self.assertEqual(result.role_selections["reference"].reason, "spatial_order")
+                self.assertEqual(result.role_selections["reference"].selected_candidate_index, reference_index)
+                self.assertEqual(result.role_selections["target"].selected_candidate_index, target_index)
+
+    def test_preserves_appearance_modifiers_in_spatial_query(self):
+        result = self.observe_spatial("left short box", "tall cabinet", "short box", "tall cabinet")
+
+        self.assertEqual(result.status, "ok")
+        self.assertEqual(result.role_selections["reference"].direction, "left")
+        self.assertEqual(result.role_selections["reference"].reason, "spatial_side")
+        self.assertEqual(result.role_selections["target"].reason, "unique_candidate")
+
+    def test_translates_only_listed_chinese_object_phrases(self):
+        for description, query in (
+            ("椅子", "chair"), ("柜子", "cabinet"), ("箱子", "box"), ("纸箱", "cardboard box"),
+            ("书架", "bookshelf"), ("冰箱", "refrigerator"), ("烤箱", "oven"), ("桌子", "table"),
+            ("花瓶", "vase"), ("小柜", "small cabinet"), ("高柜", "tall cabinet"),
+        ):
+            with self.subTest(description=description):
+                result = self.observe_spatial(description, "cabinet", query, "cabinet")
+
+                self.assertEqual(result.status, "ok")
+                self.assertEqual(result.reference.description, description)
+                self.assertEqual(result.role_selections["reference"].detector_query, query)
+                self.assertIsNone(result.role_selections["reference"].direction)
+
+    def test_keeps_candidates_with_close_centers_unresolved(self):
+        other = Detection((0, 0, 6.5, 5), 0.99, "box")
+        self.detections["reference"].append(other)
+        self.masks.clear()
+
+        result = self.observe_spatial("left box", "cabinet", "box", "cabinet")
+
+        self.assertEqual(result.status, "ambiguous_object")
+        self.assertEqual(result.detections["reference"], (self.reference, other))
+        self.assertEqual(result.role_selections["reference"].reason, "spatial_tie")
+        self.assertIsNone(result.role_selections["reference"].selected_candidate_index)
+
+    def test_keeps_weak_spatial_extreme_unresolved(self):
+        left_chair = Detection(self.reference.box, 0.540, "chair")
+        right_chair = Detection(self.target.box, 0.584, "chair")
+        impostor = Detection((0, 0, 2, 4), 0.311, "chair")
+        candidates = [right_chair, impostor, left_chair]
+        self.detections = {"reference": candidates, "target": candidates}
+        mask = np.zeros((12, 20), dtype=bool)
+        mask[:4, :2] = True
+        self.masks[impostor.box] = mask
+
+        result = self.observe_spatial("left chair", "right chair", "chair", "chair")
+
+        self.assertEqual(result.status, "ambiguous_object")
+        self.assertEqual(result.detections["reference"], tuple(candidates))
+        self.assertEqual(result.role_selections["reference"].reason, "spatial_low_support")
+        self.assertIsNone(result.role_selections["reference"].selected_candidate_index)
+        self.assertEqual(result.role_selections["target"].selected_candidate_index, 0)
+
+    def test_allows_spatial_selection_at_score_gap_threshold(self):
+        candidates = [Detection(self.reference.box, 0.70), Detection(self.target.box, 0.90)]
+        self.detections = {"reference": candidates, "target": candidates}
+
+        result = self.observe_spatial("left chair", "right chair", "chair", "chair")
+
+        self.assertEqual(result.status, "ok")
+        self.assertEqual(result.reference.detection, candidates[0])
+        self.assertEqual(result.target.detection, candidates[1])
+
+    def test_wrong_side_or_center_singleton_does_not_resolve_role(self):
+        for box in ((0, 5, 6, 12), (7, 5, 13.5, 12)):
+            with self.subTest(box=box):
+                candidate = Detection(box, 0.99, "box")
+                self.detections["reference"] = [candidate]
+                self.masks.clear()
+
+                result = self.observe_spatial("box on the right", "cabinet", "box", "cabinet")
+
+                self.assertEqual(result.status, "ambiguous_object")
+                self.assertIn("reference", result.message)
+                self.assertEqual(result.detections["reference"], (candidate,))
+                self.assertEqual(result.role_selections["reference"].reason, "spatial_side_unresolved")
+                self.assertIsNone(result.role_selections["reference"].selected_candidate_index)
+
+    def test_preserves_unsupported_or_conflicting_phrases_for_detector(self):
+        self.detections["reference"].append(Detection((12, 2, 16, 5), 0.77))
+        for description in (
+            "left-facing box", "box on the right of the door", "left of the door", "left box on the right",
+            "左侧的红椅子", "门旁高柜", "暖气片",
+        ):
+            with self.subTest(description=description):
+                result = self.observe_spatial(description, "cabinet", description, "cabinet")
+
+                self.assertEqual(result.status, "ambiguous_object")
+                self.assertIn("reference", getattr(result, "role_selections", {}))
+                selection = result.role_selections["reference"]
+                self.assertEqual(selection.detector_query, description)
+                self.assertIsNone(selection.direction)
+                self.assertEqual(selection.reason, "multiple_candidates")
 
     def test_keeps_both_ambiguous_candidates_instead_of_selecting_highest_score(self):
         other = Detection((13, 0, 19, 6), 0.99, "cabinet")
@@ -206,6 +332,20 @@ class MarkerlessObservationTests(unittest.TestCase):
         mask = self.masks[self.reference.box].copy()
         mask[5, 6] = True
         self.masks[other_box] = mask
+
+        result = self.observe()
+
+        self.assertEqual(result.status, "same_object")
+        self.assertIsNone(result.reference)
+        self.assertIsNone(result.target)
+
+    def test_rejects_a_mask_containing_almost_all_of_the_other_mask(self):
+        larger_box = (0, 1, 13, 12)
+        self.detections["target"] = [Detection(larger_box, 0.87)]
+        mask = np.zeros((12, 20), dtype=bool)
+        mask[1:12, :13] = True
+        mask[5, 0] = False
+        self.masks[larger_box] = mask
 
         result = self.observe()
 

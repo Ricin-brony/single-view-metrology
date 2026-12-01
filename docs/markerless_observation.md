@@ -1,6 +1,6 @@
 # Markerless observation
 
-The observation command takes an unmarked photo, separate descriptions for a reference and a target, and the known reference height in meters. It identifies candidates for each role and writes pixel masks for an unambiguous pair. The later geometry stage will use those observations to estimate height.
+The observation command takes an unmarked photo, separate descriptions for a reference and a target, and the known reference height in meters. It resolves the roles, writes their original-size masks, and proposes visible vertical edges with top and base evidence. The geometry stage will use these proposals to estimate height.
 
 ## Local runtime
 
@@ -30,12 +30,21 @@ Run from the repository root. Replace the photo, descriptions, and known referen
 python -m tools.inspect_markerless --image data/raw/room.jpg --reference "wooden cabinet" --target "cardboard box" --reference-height-m 0.45 --output results/markerless/room
 ```
 
-- `run.json` records the image hash and resolution, the two roles, all qualifying candidates, model metadata, elapsed observation time, and the diagnostic status. CUDA runs additionally record peak memory allocated by PyTorch in the command process.
-- `overlay.png` shows candidate boxes and highlights a successfully segmented reference in green and target in blue.
+- `run.json` records the image hash, each role's detector query and selected index, all qualifying candidates, and the diagnostic status. It also records model metadata and elapsed observation time. CUDA runs include peak memory allocated by PyTorch.
+- `edge_observations` in `run.json` records each role's measurements in pixels. Each candidate has a top point and a base point on a common observed segment, supporting boundary lines, and a ranking score. An empty candidate list includes the reason, such as a cropped mask or insufficient visible edges. The top-level status describes object selection and segmentation. Each role has its own edge status.
+- `overlay.png` shows the selected boxes or unresolved candidates. It highlights the segmented reference in green and target in blue. Circles mark the top and base of candidate edges.
 - `reference-mask.png` and `target-mask.png` are binary masks at the original image size. The command exports these when both roles have unique, distinct matches.
 - Ambiguous descriptions, missing matches, and unavailable local models return status and exit code 1. Use the status and candidate count to choose a more specific description or identify a missing runtime or checkpoint.
 
 The package and model transfer are separate from image inspection. Images stay on the local machine during inspection.
+
+### Describe similar objects
+
+Use `left chair`, `rightmost bookshelf`, or `chair on the right`. With multiple matching instances, the qualifier refers to their relative left-to-right order in the image. With a single instance, its center must fall clearly within the specified half. Candidates whose centers differ by less than 3% of image width, or a positional candidate whose detector score is more than 0.20 below another match for the same query, stay unresolved. The complete candidate list remains in `run.json`.
+
+The built-in Chinese noun vocabulary is 椅子、柜子、箱子、纸箱、书架、冰箱、烤箱、桌子、花瓶、小柜、高柜. You can combine these nouns with supported side phrases, for example `左边的椅子` and `右边椅子`. The detector receives longer descriptions outside this vocabulary directly.
+
+The role check also rejects apparent reuse of one instance or one of its parts when at least 95% of the smaller mask overlaps the other. Candidate edges use natural lines and mask evidence around the intersections. A visible cabinet-door edge can end above the floor, so any later height measurement must verify the supporting plane and the meaning of the chosen endpoints.
 
 ## Development smoke tests
 
@@ -56,3 +65,16 @@ Nine public unmarked photos were checked at the default thresholds, with one pro
 | box | chair | Multiple candidates for both roles | [Street scene](https://www.loc.gov/item/2010650525/) |
 
 The recorded weight hashes are `1a2412ef99bd74bcd3c2a246fa1e48581f8889a1300c9051974741314fc042f3` for Grounding DINO and `48c14467e5cf9e51870511feb72c89688e82dd74523142c0538b663e193ac2a7` for SAM 2.1. Transformers 4.57.6 prints a configuration-type warning because the published SAM 2.1 checkpoint is tagged for video. The image model loaded and returned masks at the original resolution in the observed runs.
+
+## Role and edge development checks
+
+The pinned models were rerun on six unmarked photos with 14 prompt pairs, including role swaps and deliberately ambiguous cases. Eleven runs resolved both roles, two remained ambiguous, and one detected that the descriptions referred to one appliance or its parts. These are object-selection results. The candidate edges still require scene geometry and support-plane verification.
+
+| Check | Result | Photo |
+| --- | --- | --- |
+| `left chair` and `chair on the right` | Selected the two distinct chairs. English role reversal and the Chinese prompts 左边的椅子 and 右边椅子 gave the corresponding selections. The plain prompt `chair` left the target ambiguous. | [Interior with chairs](https://www.loc.gov/item/2016825249/) |
+| `left white column pedestal` and `right white column pedestal` | Selected both pedestals. The highest-ranked left edge ran from (572.65, 638.29) to (570.77, 678.12) pixels. Approximate manual endpoints on the same edge were (574, 642) and (571, 677). The right pedestal lacked evidence for both intersections on one segment. | [East Room](https://www.loc.gov/item/2002713051/) |
+| `left white pedestal` and `right white pedestal` | Retained a weak leftmost candidate in the record and reported ambiguity. | [East Room](https://www.loc.gov/item/2002713051/) |
+| `gas range oven` and `oven` | Reported one appliance or its parts and produced no edge result for the pair. | [Kitchen](https://commons.wikimedia.org/wiki/File:Newly_renovated_kitchen_with_cabinets_refrigerator_stove_and_hardwood_floor.jpg) |
+| `refrigerator` and `microwave` | Recovered the microwave edge from two aligned fragments. The refrigerator lacked adequate base evidence. The microwave is mounted above the floor. | [Kitchen](https://commons.wikimedia.org/wiki/File:Newly_renovated_kitchen_with_cabinets_refrigerator_stove_and_hardwood_floor.jpg) |
+| `sofa` and `leftmost side table` | Both edge results reported cropping at the image border. | [Living room](https://commons.wikimedia.org/wiki/File:Home_decor_accessories.jpg) |
