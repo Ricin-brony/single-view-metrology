@@ -6,6 +6,7 @@ from unittest.mock import Mock, patch
 
 import numpy as np
 
+from src.markerless import Detection
 from src.markerless_hf import HuggingFaceBackend
 
 
@@ -71,6 +72,24 @@ class HuggingFaceBackendTests(unittest.TestCase):
         self.assertTrue(model_loader.from_pretrained.call_args.kwargs["use_safetensors"])
         self.assertEqual(model_loader.from_pretrained.call_args.kwargs["revision"], "test-sam")
         self.assertEqual(self.backend.metadata["device"], "cpu")
+
+    def test_spatial_views_map_cropped_and_mirrored_boxes_to_original_pixels(self):
+        image = np.zeros((7, 20, 3), dtype=np.uint8)
+        image[0, 0] = 31
+        image[0, -1] = 19
+        with patch.object(self.backend, "_detect", return_value={"reference": [Detection((1, 1, 3, 6), 0.74)]}) as detect:
+            views = self.backend.detect_spatial_views(image, "chair", "right")
+
+        self.assertEqual(views[0].window, (0, 20))
+        self.assertEqual(views[0].candidates[0].box, (1, 1, 3, 6))
+        self.assertEqual(views[1].window, (0, 20))
+        self.assertEqual(views[1].candidates[0].box, (17, 1, 19, 6))
+        self.assertEqual(views[2].window, (6, 20))
+        self.assertEqual(views[2].candidates[0].box, (7, 1, 9, 6))
+        self.assertEqual(views[3].window, (6, 20))
+        self.assertEqual(views[3].candidates[0].box, (17, 1, 19, 6))
+        self.assertEqual(detect.call_args_list[1].args[0][0, 0, 0], 19)
+        self.assertEqual([call.kwargs["box_threshold"] for call in detect.call_args_list[:3]], [0.25, 0.25, 0.30])
 
     def test_missing_dependencies_and_weights_explain_how_to_continue(self):
         with patch.dict(sys.modules, {"torch": None}):

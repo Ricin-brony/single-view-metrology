@@ -2,7 +2,7 @@ import unittest
 
 import numpy as np
 
-from src.markerless import BackendUnavailableError, Detection, observe_markerless
+from src.markerless import BackendUnavailableError, Detection, SpatialView, observe_markerless
 
 
 class FakeBackend:
@@ -18,6 +18,18 @@ class FakeBackend:
 
     def segment(self, image, box):
         return self.masks[box]
+
+
+class ViewBackend(FakeBackend):
+    def __init__(self, candidates, masks, views):
+        super().__init__({"reference": candidates, "target": candidates}, masks,
+                         {"reference": "chair", "target": "chair"})
+        self.views = views
+
+    def detect_spatial_views(self, image, description, direction):
+        if description != "chair" or direction != "right":
+            return []
+        return [SpatialView(name, window, tuple(candidates)) for name, window, candidates in self.views]
 
 
 class MarkerlessObservationTests(unittest.TestCase):
@@ -147,6 +159,137 @@ class MarkerlessObservationTests(unittest.TestCase):
         self.assertEqual(result.status, "ok")
         self.assertEqual(result.reference.detection, candidates[0])
         self.assertEqual(result.target.detection, candidates[1])
+
+    def observe_pair_with_views(self, candidates, views):
+        backend = ViewBackend(candidates, self.masks, views)
+        return observe_markerless(self.image, "right chair", "left chair", 0.42, backend)
+
+    def test_accepts_weak_initial_detection_corroborated_in_separate_views(self):
+        weak = Detection(self.target.box, 0.31, "chair")
+        alternate = Detection(self.target.box, 0.54, "chair")
+        candidates = [self.reference, weak]
+
+        result = self.observe_pair_with_views(candidates, (
+            ("mirror", (0, 20), [alternate]), ("right crop", (4, 20), [alternate]),
+        ))
+
+        self.assertEqual(result.status, "ok")
+        self.assertEqual(result.reference.detection, weak)
+        self.assertEqual(result.target.detection, self.reference)
+        self.assertEqual(result.detections["reference"], tuple(candidates))
+        self.assertEqual(result.role_selections["reference"].reason, "spatial_joint_corroborated")
+        self.assertEqual(result.role_selections["reference"].supporting_views, ["mirror", "right crop"])
+
+    def test_recovers_a_second_instance_corroborated_in_overlapping_views(self):
+        alternate = Detection(self.target.box, 0.64, "chair")
+
+        result = self.observe_pair_with_views([self.reference], (
+            ("mirror", (0, 20), [alternate]), ("right crop", (4, 20), [alternate]),
+        ))
+
+        self.assertEqual(result.status, "ok")
+        self.assertEqual(result.reference.detection, alternate)
+        self.assertEqual(result.target.detection, self.reference)
+        self.assertEqual(result.role_selections["reference"].selected_candidate_index, 1)
+        self.assertEqual(result.detections["reference"], (self.reference, alternate))
+        self.assertEqual(result.role_selections["reference"].reason, "spatial_joint_recovered")
+
+    def test_recovery_requires_more_than_one_crop_window(self):
+        result = self.observe_pair_with_views([self.reference], (
+            ("crop", (4, 20), [self.target]), ("mirrored crop", (4, 20), [self.target]),
+        ))
+
+        self.assertEqual(result.status, "ambiguous_object")
+        self.assertEqual(result.detections["reference"], (self.reference,))
+
+    def test_crop_seam_cannot_corroborate_a_full_image_candidate(self):
+        alternate = Detection(self.target.box, 0.64, "chair")
+        result = self.observe_pair_with_views([self.reference], (
+            ("mirror", (0, 20), [alternate]), ("crop at seam", (8, 20), [alternate]),
+        ))
+
+        self.assertEqual(result.status, "ambiguous_object")
+        self.assertEqual(result.detections["reference"], (self.reference,))
+
+    def test_new_pair_candidate_requires_same_phrase_in_an_intact_view(self):
+        alternate = Detection(self.target.box, 0.64, "chair")
+        full_frame_unlabeled = Detection(self.target.box, 0.28)
+
+        result = self.observe_pair_with_views([self.reference], (
+            ("full mirror", (0, 20), [full_frame_unlabeled]),
+            ("wider crop", (4, 20), [alternate]), ("narrower crop", (7, 20), [alternate]),
+        ))
+
+        self.assertEqual(result.status, "ambiguous_object")
+
+    def test_new_pair_candidate_can_use_weak_intact_view_with_exact_phrase(self):
+        alternate = Detection(self.target.box, 0.64, "chair")
+        full_frame_weak = Detection(self.target.box, 0.253, "chair")
+
+        result = self.observe_pair_with_views([self.reference], (
+            ("full original", (0, 20), [full_frame_weak]),
+            ("right crop", (4, 20), [alternate]),
+        ))
+
+        self.assertEqual(result.status, "ok")
+        self.assertEqual(result.reference.detection, alternate)
+
+    def test_two_intact_detections_can_use_crop_only_corroboration(self):
+        weak = Detection(self.target.box, 0.31, "chair")
+        alternate = Detection(self.target.box, 0.64, "chair")
+
+        result = self.observe_pair_with_views([self.reference, weak], (
+            ("wider crop", (4, 20), [alternate]), ("narrower crop", (7, 20), [alternate]),
+        ))
+
+        self.assertEqual(result.status, "ok")
+        self.assertEqual(result.reference.detection, weak)
+
+    def test_recovery_rejects_competing_repeated_instances(self):
+        alternatives = [Detection((8, 1, 12, 11), 0.65, "chair"), Detection((14, 2, 20, 11), 0.60, "chair")]
+
+        result = self.observe_pair_with_views([self.reference], (
+            ("mirror", (0, 20), alternatives), ("right crop", (4, 20), alternatives),
+        ))
+
+        self.assertEqual(result.status, "ambiguous_object")
+        self.assertIsNone(result.reference)
+
+    def test_recovery_vetoes_a_confident_farther_instance_seen_once(self):
+        middle = Detection((9, 1, 12, 11), 0.48, "chair")
+        farther = Detection((14, 2, 19, 11), 0.91, "chair")
+        mask = np.zeros(self.image.shape[:2], dtype=bool)
+        mask[1:11, 9:12] = True
+        self.masks[middle.box] = mask
+
+        result = self.observe_pair_with_views([self.reference], (
+            ("mirror", (0, 20), [middle, farther]),
+            ("right crop", (4, 20), [Detection(middle.box, 0.31, "chair")]),
+        ))
+
+        self.assertEqual(result.status, "ambiguous_object")
+        self.assertIsNone(result.reference)
+
+    def test_repeated_weak_views_do_not_resolve_a_missing_instance(self):
+        weak = Detection(self.target.box, 0.38, "chair")
+
+        result = self.observe_pair_with_views([self.reference], (
+            ("mirror", (0, 20), [weak]), ("right crop", (4, 20), [weak]),
+        ))
+
+        self.assertEqual(result.status, "ambiguous_object")
+
+    def test_recovered_pair_still_refuses_reused_instance_masks(self):
+        mask = np.ones(self.image.shape[:2], dtype=bool)
+        self.masks[self.reference.box] = mask
+        self.masks[self.target.box] = mask
+        alternate = Detection(self.target.box, 0.64, "chair")
+
+        result = self.observe_pair_with_views([self.reference], (
+            ("mirror", (0, 20), [alternate]), ("right crop", (4, 20), [alternate]),
+        ))
+
+        self.assertEqual(result.status, "same_object")
 
     def test_wrong_side_or_center_singleton_does_not_resolve_role(self):
         for box in ((0, 5, 6, 12), (7, 5, 13.5, 12)):

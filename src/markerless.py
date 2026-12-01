@@ -20,11 +20,16 @@ Direction = Literal["left", "right"]
 SelectionReason = Literal[
     "no_candidates", "unique_candidate", "multiple_candidates", "spatial_order",
     "spatial_side", "spatial_tie", "spatial_side_unresolved", "spatial_low_support",
+    "spatial_joint_corroborated", "spatial_joint_recovered",
 ]
 ROLES = ("reference", "target")
 _SAME_OBJECT_MASK_CONTAINMENT = 0.95
 _SPATIAL_MARGIN_FRACTION = 0.03
 _SPATIAL_MAX_SCORE_GAP = 0.20
+_SPATIAL_VIEW_MIN_SCORE = 0.42
+_SPATIAL_VIEW_MIN_IOU = 0.75
+_SPATIAL_VIEW_CONFLICT_SCORE = 0.60
+_SPATIAL_CONTEXT_MIN_SCORE = 0.25
 _CHINESE_QUERIES = {
     "椅子": "chair",
     "柜子": "cabinet",
@@ -73,11 +78,23 @@ class Detection:
     label: str = ""
 
 
+@dataclass(frozen=True)
+class SpatialView:
+    """Detections from a reprocessed image window, in full-image coordinates."""
+
+    name: str
+    window: tuple[int, int]
+    candidates: tuple[Detection, ...]
+
+
 class MarkerlessBackend(Protocol):
     """Models operating on the same uint8 BGR image of shape (H, W, 3).
 
     Raise BackendUnavailableError when models cannot load and RuntimeError
     when inference fails.
+
+    A backend may also provide detect_spatial_views(image, description,
+    direction), returning SpatialView records for a bounded spatial retry.
     """
 
     def detect(
@@ -112,6 +129,8 @@ class RoleSelection:
     direction: Direction | None
     selected_candidate_index: int | None
     reason: SelectionReason
+    supporting_views: list[str] = field(default_factory=list, hash=False)
+    selected_view: str | None = None
 
 
 @dataclass(frozen=True, eq=False)
@@ -216,6 +235,132 @@ def _select_role(
     return RoleSelection(query, direction, index, "spatial_order")
 
 
+def _box_area(box: Box) -> float:
+    return (box[2] - box[0]) * (box[3] - box[1])
+
+
+def _box_intersection(first: Box, second: Box) -> float:
+    return (max(0, min(first[2], second[2]) - max(first[0], second[0]))
+            * max(0, min(first[3], second[3]) - max(first[1], second[1])))
+
+
+def _same_view_box(first: Box, second: Box) -> bool:
+    intersection = _box_intersection(first, second)
+    return intersection >= _SPATIAL_VIEW_MIN_IOU * (_box_area(first) + _box_area(second) - intersection)
+
+
+def _distinct_view_boxes(first: Box, second: Box) -> bool:
+    return _box_intersection(first, second) < 0.90 * min(_box_area(first), _box_area(second))
+
+
+def _normalized_phrase(phrase: str) -> str:
+    return " ".join(phrase.casefold().split()).rstrip(".").strip()
+
+
+def _matching_view_candidate(views, shape, anchor, direction, expected, phrase):
+    """Require one distinct box repeated in image windows of different extents."""
+    width = shape[1]
+    anchor_center = (anchor.box[0] + anchor.box[2]) / 2
+    sign = 1 if direction == "right" else -1
+    observations = []
+    for view in views:
+        if (not isinstance(view, SpatialView) or not isinstance(view.name, str) or not view.name
+                or not isinstance(view.window, tuple) or len(view.window) != 2
+                or not 0 <= view.window[0] < view.window[1] <= width):
+            raise ValueError("Spatial views must retain their original image windows.")
+        start, end = view.window
+        seam_margin = max(1.0, 0.012 * (end - start))
+        detections = _validated_detections({"reference": view.candidates}, shape)["reference"]
+        for candidate in detections:
+            left, _, right, _ = candidate.box
+            if left < start or right > end:
+                raise ValueError("Spatial-view detection lies outside its window.")
+            if (start > 0 and left - start < seam_margin) or (end < width and end - right < seam_margin):
+                continue
+            center_delta = (left + right) / 2 - anchor_center
+            if sign * center_delta < _SPATIAL_MARGIN_FRACTION * width:
+                continue
+            if not _distinct_view_boxes(anchor.box, candidate.box):
+                continue
+            observations.append((view, candidate))
+
+    verified = []
+    for view, candidate in observations:
+        if candidate.score < _SPATIAL_VIEW_MIN_SCORE:
+            continue
+        matching = [(other, evidence) for other, evidence in observations if _same_view_box(candidate.box, evidence.box)]
+        if expected is None and not any(
+            other.window == (0, width) and evidence.score >= _SPATIAL_CONTEXT_MIN_SCORE
+            and _normalized_phrase(evidence.label) == phrase
+            for other, evidence in matching
+        ):
+            continue
+        if any(max(abs(a - b) for a, b in zip(view.window, other.window)) >= _SPATIAL_MARGIN_FRACTION * width
+               for other, _ in matching):
+            verified.append((view, candidate, list(dict.fromkeys(other.name for other, _ in matching))))
+
+    if not verified:
+        return None
+    view, candidate, names = max(verified, key=lambda item: item[1].score)
+    if any(not _same_view_box(candidate.box, other.box) for _, other, _ in verified):
+        return None
+    if expected is not None and not _same_view_box(candidate.box, expected.box):
+        return None
+    # A distinct, strong match farther in the requested direction can still
+    # be the requested object when it is visible in only one retry window.
+    selected_center = (candidate.box[0] + candidate.box[2]) / 2
+    if any(other.score >= _SPATIAL_VIEW_CONFLICT_SCORE
+           and sign * ((other.box[0] + other.box[2]) / 2 - selected_center) >= _SPATIAL_MARGIN_FRACTION * width
+           and _distinct_view_boxes(candidate.box, other.box)
+           and not _same_view_box(candidate.box, other.box)
+           for _, other in observations):
+        return None
+    return candidate, view.name, names
+
+
+def _retry_spatial_pair(backend, image, detections, selections):
+    retry = getattr(backend, "detect_spatial_views", None)
+    first, second = (selections[role] for role in ROLES)
+    queries = {_normalized_phrase(selection.detector_query) for selection in selections.values()}
+    candidates = detections["reference"]
+    if (not callable(retry) or {first.direction, second.direction} != {"left", "right"}
+            or len(queries) != 1 or candidates != detections["target"] or len(candidates) not in (1, 2)):
+        return detections, selections
+
+    failed = [role for role in ROLES if selections[role].selected_candidate_index is None]
+    if len(failed) != 1:
+        return detections, selections
+    role = failed[0]
+    missing = selections[role]
+    if missing.reason not in ("spatial_low_support", "spatial_side_unresolved"):
+        return detections, selections
+    other = next(other for other in ROLES if other != role)
+    anchor_index = selections[other].selected_candidate_index
+    anchor = candidates[anchor_index]
+    expected_index = 1 - anchor_index
+    expected = candidates[expected_index] if len(candidates) == 2 else None
+    try:
+        views = retry(image, missing.detector_query, missing.direction)
+        recovered = _matching_view_candidate(
+            views, image.shape[:2], anchor, missing.direction, expected, next(iter(queries)),
+        )
+    except (RuntimeError, TypeError, ValueError):
+        return detections, selections
+    if recovered is None:
+        return detections, selections
+
+    revised, source, names = recovered
+    if expected is None:
+        detections = {item: pair + (revised,) for item, pair in detections.items()}
+    selections = dict(selections)
+    selections[role] = RoleSelection(
+        missing.detector_query, missing.direction, expected_index,
+        "spatial_joint_recovered" if expected is None else "spatial_joint_corroborated", names,
+        source if expected is None else None,
+    )
+    return detections, selections
+
+
 def _ambiguity_message(role: str, selection: RoleSelection) -> str:
     if selection.reason == "spatial_tie":
         return f"The {role} candidates are too close horizontally to identify the {selection.direction} object."
@@ -239,7 +384,14 @@ def observe_markerless(
     must lead the next candidate by at least 3% of image width, or sit at least 3%
     into the requested image half when there is a single candidate. A spatial
     extreme with a score more than 0.20 below the strongest match for its query
-    leaves the role unresolved. Other phrases require a unique candidate. Each
+    needs independent corroboration. Opposite sides of one phrase can form a
+    pair when a local backend finds the entire unresolved candidate across
+    distinct image windows with a single consistent placement beside the other role.
+    The boxes must agree at 0.75 IoU and one repeat must score at least 0.42.
+    A distinct farther match with a score of at least 0.60 leaves the pair unresolved.
+    A newly introduced object must also match the full phrase in an intact
+    image view at a score of at least 0.25.
+    Other phrases require a unique candidate. Each
     mask must have foreground inside its box. Identical boxes or at least 95%
     overlap relative to the smaller mask indicate possible instance or part
     reuse. This step uses no target height or annotation data.
@@ -271,6 +423,7 @@ def observe_markerless(
         role: _select_role(query, direction, detections[role], image.shape[1])
         for role, (query, direction) in queries.items()
     }
+    detections, selections = _retry_spatial_pair(backend, image, detections, selections)
     diagnostics = {"detections": detections, "role_selections": selections}
     missing = [role for role in ROLES if not detections[role]]
     if missing:

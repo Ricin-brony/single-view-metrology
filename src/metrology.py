@@ -327,6 +327,8 @@ def main(argv=None, *, markerless_backend_factory=None):
         for row in record["measurements"]:
             if row["status"] == "rejected":
                 print(row["reason"], file=sys.stderr)
+        if record.get("suggestion"):
+            print(record["suggestion"], file=sys.stderr)
         return 1
     if args.mode == "markerless":
         print(f"Target height: {record['measurements'][0]['height_m'] * 100:.2f} cm")

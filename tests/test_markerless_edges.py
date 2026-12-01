@@ -17,6 +17,21 @@ def polygon_scene(points):
     return image, mask
 
 
+def interior_crease_scene(left_top_contrast=True):
+    outline = np.zeros((400, 420), dtype=np.uint8)
+    cv2.fillConvexPoly(outline, np.array(((92, 88), (186, 53), (291, 91), (298, 283),
+                                         (199, 335), (102, 282)), dtype=np.int32), 1)
+    image = np.full((*outline.shape, 3), 202, dtype=np.uint8)
+    faces = (
+        (((0, 142), (92, 88), (183, 142), (199, 335), (102, 282), (0, 282)), 91),
+        (((183, 142), (291, 91), (419, 141), (419, 283), (298, 283), (199, 335)), 143),
+        (((92, 88), (186, 53), (291, 91), (183, 142)), 168 if left_top_contrast else 91),
+    )
+    for vertices, level in faces:
+        cv2.fillConvexPoly(image, np.array(vertices, dtype=np.int32), (level,) * 3)
+    return image, outline.astype(bool)
+
+
 class MeasurementEdgeTests(unittest.TestCase):
     def assert_edge_endpoints(self, candidate, expected_pairs, tolerance=3.0):
         self.assertTrue(
@@ -156,6 +171,86 @@ class MeasurementEdgeTests(unittest.TestCase):
         result = locate_measurement_edges(image, visible_mask)
 
         self.assertEqual(result["status"], "insufficient_edge_evidence")
+
+    def test_recovers_an_interior_crease_with_two_visible_top_rims(self):
+        image, mask = interior_crease_scene()
+
+        result = locate_measurement_edges(image, mask)
+
+        self.assertEqual(result["status"], "ok", result["message"])
+        self.assert_edge_endpoints(result["selected"], (((183, 142), (199, 335)),))
+        self.assertIn("second_top_boundary_segment", result["selected"]["evidence"])
+
+    def test_exports_observed_arms_connected_to_the_same_base(self):
+        image, mask = interior_crease_scene()
+
+        result = locate_measurement_edges(image, mask)
+
+        self.assertEqual(result["status"], "ok", result["message"])
+        evidence = result["selected"]["evidence"]
+        self.assertEqual(evidence["base_boundary_segments"][0], evidence["base_boundary_segment"])
+        self.assertTrue(any(np.linalg.norm(np.asarray(arm[1]) - arm[0]) > 70
+                            for arm in evidence["base_boundary_segments"][1:]))
+        self.assertEqual(evidence["top_boundary_segments"][:2],
+                         [evidence["top_boundary_segment"], evidence["second_top_boundary_segment"]])
+
+    def test_an_interior_crease_with_one_top_arm_lacks_a_complete_corner(self):
+        image, mask = interior_crease_scene(left_top_contrast=False)
+
+        result = locate_measurement_edges(image, mask)
+
+        self.assertEqual(result["status"], "insufficient_edge_evidence")
+
+    def test_printed_rims_cannot_end_a_crease_that_continues_above_them(self):
+        image, mask = interior_crease_scene()
+        false_junction = (188, 206)
+        faces = (
+            (((0, 142), (92, 88), false_junction, (199, 335), (102, 282), (0, 282)), 91),
+            ((false_junction, (291, 91), (419, 141), (419, 283), (298, 283), (199, 335)), 143),
+            (((92, 88), (183, 142), false_junction), 148),
+            (((183, 142), (291, 91), false_junction), 188),
+        )
+        for vertices, level in faces:
+            cv2.fillConvexPoly(image, np.array(vertices, dtype=np.int32), (level,) * 3)
+
+        result = locate_measurement_edges(image, mask)
+
+        for candidate in result["candidates"]:
+            self.assert_edge_endpoints(candidate, (((183, 142), (199, 335)),))
+
+    def test_exterior_edge_can_meet_an_observed_rim_below_a_low_contrast_top(self):
+        silhouette = np.zeros((340, 420), dtype=np.uint8)
+        cv2.fillConvexPoly(silhouette, np.array(((83, 62), (235, 63), (291, 111), (279, 273), (89, 273))), 1)
+        image = np.full((*silhouette.shape, 3), 203, dtype=np.uint8)
+        cv2.fillConvexPoly(image, np.array(((0, 111), (291, 111), (279, 273), (0, 273))), (90, 90, 90))
+
+        result = locate_measurement_edges(image, silhouette.astype(bool))
+
+        self.assertEqual(result["status"], "ok", result["message"])
+        self.assert_edge_endpoints(result["selected"], (((291, 111), (279, 273)),))
+        self.assertEqual(result["selected"]["evidence"]["method"], "observed_top_face_rim")
+
+    def test_rear_corner_cannot_be_joined_to_a_front_base_on_one_image_line(self):
+        outline = ((88, 50), (236, 55), (268, 106), (248, 242), (91, 242), (91, 110), (88, 107))
+        image, silhouette = polygon_scene(outline)
+        upper = np.array(((88, 50), (236, 55), (268, 106), (88, 107)))
+        cv2.fillConvexPoly(image, upper, (160, 170, 177))
+
+        result = locate_measurement_edges(image, silhouette)
+
+        self.assertEqual(result["status"], "ok", result["message"])
+        for candidate in result["candidates"]:
+            self.assert_edge_endpoints(candidate, (((91, 107), (91, 242)), ((268, 106), (248, 242))))
+
+    def test_an_opposite_outline_corner_alone_does_not_confirm_a_printed_rim(self):
+        image, silhouette = polygon_scene(((80, 49), (195, 49), (230, 95), (230, 211), (80, 211)))
+        image[silhouette] = 64
+        image[silhouette & (np.indices(silhouette.shape)[0] >= 95)] = 110
+
+        result = locate_measurement_edges(image, silhouette)
+
+        self.assertTrue(all(candidate["evidence"].get("method") != "observed_front_face_rim"
+                            for candidate in result["candidates"]))
 
 
 if __name__ == "__main__":

@@ -18,6 +18,27 @@ from .markerless_support import find_rectangular_support_candidates, select_meas
 from .results import write_replay_annotations, write_results
 
 
+_CAPTURE_SUGGESTIONS = {
+    "edges": "Retake with a whole upright edge of each object visible from top to foot.",
+    "scene_directions": "Retake with longer straight edges along the vertical and two floor directions.",
+    "height": "Retake so the tops and feet separate clearly in the image, with both feet away from the horizon.",
+}
+
+
+def _suggestion(record):
+    if record["stage"] == "objects":
+        status = (record["role_observation"] or {}).get("status")
+        if status in {"ambiguous_object", "missing_object", "same_object"}:
+            return "Describe two distinct objects using their type, appearance, or left and right position."
+    if record["stage"] == "support" and record["support"] is not None:
+        reason = record["support"]["reason"]
+        if reason == "inconsistent_edges":
+            return "Retake with both the top and bottom edges of each upright face visible."
+        if not reason.startswith("support_backend_"):
+            return "Show both feet touching the same flat surface and leave some of that surface visible around them."
+    return _CAPTURE_SUGGESTIONS.get(record["stage"])
+
+
 def _check_destinations(image_path, folder, names):
     source = image_path.resolve()
     for name in names:
@@ -155,6 +176,7 @@ def measure_markerless(
         result["status"] = record["status"] = "ok"
     except (OSError, ValueError, cv2.error) as error:
         result["reason"] = str(error)
+    record["suggestion"] = _suggestion(record) if record["status"] == "rejected" else None
     record["measurements"] = [result]
     record["backend"] = getattr(backend, "metadata", None)
     if debug is not None and record["status"] == "ok":

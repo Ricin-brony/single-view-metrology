@@ -32,10 +32,10 @@ python -m src.metrology --mode manual --input results/markerless/take-02/replay 
 ```
 
 - `run.json` records model metadata, role assignments, edge candidates, scene directions and line residuals, support evidence, selected endpoints, and the final status. The same line cannot serve as both a measurement axis and independent evidence for the vertical. If competing scene fits remain, a rectangular support with four observed sides can corroborate the horizon before the final contact check.
-- `overlay.png` shows the accepted endpoints and recovered geometry. `heights.csv` records a height for accepted runs. Rejections return exit code 1 with an empty height and an explanation.
+- `overlay.png` shows the accepted endpoints and recovered geometry. `heights.csv` records a height for accepted runs. Rejections return exit code 1 with an empty height and an explanation. Capture or description suggestions are printed to stderr and included as `suggestion` in `run.json` when applicable.
 - Replay stores the observed line segments and exact fitted vanishing points. The replay uses those points when the source image and lines match. After an edit to the lines, manual mode fits the edited lines again.
 
-### December 2 development photos
+### December 2 development photos, Round 3 baseline
 
 The same two role descriptions were used on all 15 full-resolution photos. The right box supplied the 20.58 cm scale. For take 02 the left box measured 30.84 cm against a tape reading of 30.76 cm, an absolute error of about 0.08 cm. The height solver received the reference height only.
 
@@ -45,6 +45,21 @@ The same two role descriptions were used on all 15 full-resolution photos. The r
 | Spare marker board visible in background (6) | 0 | 3 | 3 |
 
 All cases used natural image geometry. The spare board was outside the supporting surface, and marker identification was used only to audit the photos. The cohort uses the same objects and room, and was used during development.
+
+### Round 4 development check
+
+The same 15 originals, role descriptions, and 20.58 cm reference height were reused. The candidate stage retries unresolved pairs with corroborated views. Edge extraction combines line segments and image contrast at multiple scales and checks whether the observed top and bottom rims meet the same upright. The contact check still requires both feet to touch one visible support.
+
+| Photos | Correct role pairs | Accepted | Still rejected |
+| --- | ---: | ---: | --- |
+| No markers in frame (9) | 9, up from 3 | 5, up from 1 | 3 edge-to-scene consistency checks and 1 competing scene frame |
+| Spare marker board visible in background (6) | 6, up from 3 | 0 | 3 edge extractions, 2 competing scene frames, and 1 edge-to-scene consistency check |
+
+The accepted takes were 01, 02, 08, 09, and 10. Their mean absolute error was 0.27 cm, the median absolute relative error was 0.89%, and the largest absolute error was 0.72 cm. Each saved scene replayed the same height. These are same-scene development photos. Future independent validation will use new physical setups and photos.
+
+Ten real negative runs returned no height. They covered missing or ambiguous descriptions, reuse of one instance, cropped or occluded objects, and objects on different supports. The three appliance queries that could previously label the same refrigerator as a second oven or microwave now return an unresolved role. The different-support photo was rejected during scene-direction fitting. Shared-support rejection is also tested directly with synthetic separated and elevated contacts.
+
+An isolated calibration probe used approximate manual endpoints and the EXIF focal-length tag to check scene-direction hypotheses. Take 11 remained unresolved with that prior. GeoCalib was reviewed as a source of independent focal-length and gravity evidence. The local checkpoint download did not complete, so there is no GeoCalib inference result for this cohort. [GeoCalib paper](https://www.ecva.net/papers/eccv_2024/papers_ECCV/html/5636_ECCV_2024_paper.php) · [Official GeoCalib implementation](https://github.com/cvg/GeoCalib)
 
 ## Inspect one photo
 
@@ -64,7 +79,9 @@ The package and model transfer are separate from image inspection. Images stay o
 
 ### Describe similar objects
 
-Use `left chair`, `rightmost bookshelf`, or `chair on the right`. With multiple matching instances, the qualifier refers to their relative left-to-right order in the image. With a single instance, its center must fall clearly within the specified half. Candidates whose centers differ by less than 3% of image width, or a positional candidate whose detector score is more than 0.20 below another match for the same query, stay unresolved. The complete candidate list remains in `run.json`.
+Use `left chair`, `rightmost bookshelf`, or `chair on the right`. With multiple matching instances, the qualifier refers to their relative left-to-right order in the image. With a single instance, its center must fall clearly within the specified half. The first pass leaves candidates unresolved when their centers differ by less than 3% of image width or the chosen positional candidate scores more than 0.20 below another match. The complete candidate list remains in `run.json`.
+
+When complementary left and right descriptions share the same object phrase, the detector can retry an unresolved role in overlapping views and in the mirrored photo. Its candidates map back to original-image coordinates. A recovered object needs agreement across crop windows and matching phrase evidence in an uncropped view. A strong competing instance can still leave the role unresolved. `run.json` records the views that corroborate the selected detection.
 
 The built-in Chinese noun vocabulary is 椅子、柜子、箱子、纸箱、书架、冰箱、烤箱、桌子、花瓶、小柜、高柜. You can combine these nouns with supported side phrases, for example `左边的椅子` and `右边椅子`. The detector receives longer descriptions outside this vocabulary directly.
 

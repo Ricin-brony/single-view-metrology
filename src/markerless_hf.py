@@ -5,7 +5,7 @@ from collections.abc import Mapping
 import cv2
 import numpy as np
 
-from .markerless import BackendUnavailableError, Box, Detection
+from .markerless import BackendUnavailableError, Box, Detection, Direction, SpatialView, _SPATIAL_CONTEXT_MIN_SCORE
 
 
 DETECTOR_MODEL = "IDEA-Research/grounding-dino-tiny"
@@ -122,6 +122,11 @@ class HuggingFaceBackend:
 
     def detect(self, image: np.ndarray, descriptions: Mapping[str, str]) -> dict[str, list[Detection]]:
         """Return candidates in original image coordinates, grouped by prompt role."""
+        return self._detect(image, descriptions, box_threshold=self._box_threshold)
+
+    def _detect(
+        self, image: np.ndarray, descriptions: Mapping[str, str], *, box_threshold: float,
+    ) -> dict[str, list[Detection]]:
         if not descriptions:
             return {}
         rgb = cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
@@ -142,7 +147,7 @@ class HuggingFaceBackend:
                 with self._torch.inference_mode():
                     outputs = model(**inputs)
                     result = processor.post_process_grounded_object_detection(
-                        outputs, inputs["input_ids"], threshold=self._box_threshold,
+                        outputs, inputs["input_ids"], threshold=box_threshold,
                         text_threshold=self._text_threshold, target_sizes=[(height, width)],
                     )[0]
                 candidates = []
@@ -177,3 +182,30 @@ class HuggingFaceBackend:
         if mask.shape != image.shape[:2] or mask.dtype != np.bool_:
             raise RuntimeError("SAM 2 returned a mask with an unexpected size or data type")
         return mask
+
+    def detect_spatial_views(self, image: np.ndarray, description: str, direction: Direction) -> list[SpatialView]:
+        """Redetect one phrase in intact images and overlapping side windows."""
+        width = image.shape[1]
+        windows = [("full original", 0, width, False), ("full mirror", 0, width, True)]
+        for percent in (72, 60, 54):
+            extent = round(width * percent / 100)
+            if not 0 < extent < width:
+                continue
+            start, end = (0, extent) if direction == "left" else (width - extent, width)
+            name = f"{direction} {percent}%"
+            windows.extend(((name, start, end, False), (f"{name} mirror", start, end, True)))
+
+        views = []
+        for name, start, end, mirrored in windows:
+            section = image[:, start:end]
+            if mirrored:
+                section = cv2.flip(section, 1)
+            candidates = []
+            threshold = min(self._box_threshold, _SPATIAL_CONTEXT_MIN_SCORE) if end - start == width else self._box_threshold
+            for detection in self._detect(section, {"reference": description}, box_threshold=threshold)["reference"]:
+                left, top, right, bottom = detection.box
+                if mirrored:
+                    left, right = end - start - right, end - start - left
+                candidates.append(Detection((start + left, top, start + right, bottom), detection.score, detection.label))
+            views.append(SpatialView(name, (start, end), tuple(candidates)))
+        return views

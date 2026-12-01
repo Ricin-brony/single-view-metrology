@@ -323,6 +323,32 @@ class MeasurementPairTests(unittest.TestCase):
         self.assertEqual(result["status"], "rejected")
         self.assertEqual(result["reason"], "inconsistent_edges")
 
+    def test_accepts_a_horizontal_arm_traced_further_from_the_same_corner(self):
+        evidence = self.edges["target"]["candidates"][0]["evidence"]
+        horizontal = evidence["top_boundary_segment"]
+        evidence["top_boundary_segment"] = [[111, 35], [125, 50]]
+        evidence["top_boundary_segments"] = [evidence["top_boundary_segment"], horizontal]
+
+        result = self.select()
+
+        self.assertEqual(result["reason"], "observed_common_floor")
+
+    def test_rejects_two_top_rims_pointing_along_the_same_ground_direction(self):
+        evidence = self.edges["target"]["candidates"][0]["evidence"]
+        evidence["second_top_boundary_segment"] = [[111, 35], [103, 35]]
+
+        result = self.select()
+
+        self.assertEqual(result["reason"], "inconsistent_edges")
+
+    def test_accepts_top_rims_in_two_distinct_ground_directions(self):
+        evidence = self.edges["target"]["candidates"][0]["evidence"]
+        evidence["second_top_boundary_segment"] = [[111, 35], [97, 25]]
+
+        result = self.select()
+
+        self.assertEqual(result["reason"], "observed_common_floor")
+
     def test_prefers_floor_supported_candidate_over_higher_ranked_panel_edge(self):
         self.edges["target"]["candidates"].insert(0, edge((111, 82), (111, 35), score=0.98))
 
@@ -339,6 +365,21 @@ class MeasurementPairTests(unittest.TestCase):
 
         self.assertEqual(result["reason"], "observed_common_floor")
         self.assertEqual(result["objects"]["target"], [[111, 90], [111, 30]])
+
+    def test_one_local_mask_indent_does_not_invalidate_an_observed_edge(self):
+        self.observation.target.mask[42:51, 111:116] = False
+
+        result = self.select()
+
+        self.assertEqual(result["reason"], "observed_common_floor")
+        self.assertEqual(result["objects"]["target"], [[111, 90], [111, 35]])
+
+    def test_multiple_mask_indents_still_invalidate_the_shaft(self):
+        self.observation.target.mask[42:58, 111:116] = False
+
+        result = self.select()
+
+        self.assertEqual(result["reason"], "inconsistent_edges")
 
     def test_allows_small_mask_boundary_uncertainty_in_high_resolution_photo(self):
         scale = 15

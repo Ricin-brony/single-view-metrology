@@ -54,16 +54,27 @@ def _angle(start, end, point, *, anchor):
     return degrees(asin(min(1.0, sine)))
 
 
-def _boundary_angle(segment, directions):
+def _boundary_angle(segment, point):
     points = np.asarray(segment, dtype=float)
     if points.shape != (2, 2) or not np.isfinite(points).all():
         return None
     start, end = points
-    angles = [
-        residual for label in ("h1", "h2")
-        if (residual := _angle(start, end, directions[label], anchor=(start + end) / 2)) is not None
-    ]
-    return min(angles, default=None)
+    return _angle(start, end, point, anchor=(start + end) / 2)
+
+
+def _boundary_residual(evidence, end, directions):
+    primary = evidence[f"{end}_boundary_segment"]
+    secondary = evidence.get("second_top_boundary_segment") if end == "top" else None
+    first, second = directions["h1"], directions["h2"]
+    if secondary is not None:
+        # Two observed rims of an interior top-face corner must corroborate
+        # distinct horizontal directions, even when either rim alone fits.
+        assignments = [(_boundary_angle(primary, a), _boundary_angle(secondary, b))
+                       for a, b in ((first, second), (second, first))]
+        return min((max(a, b) for a, b in assignments if a is not None and b is not None), default=None)
+    arms = (primary, *evidence.get(f"{end}_boundary_segments", ()))
+    return min((angle for arm in arms for direction in (first, second)
+                if (angle := _boundary_angle(arm, direction)) is not None), default=None)
 
 
 def _axis_data(candidate, mask, directions, horizon, record):
@@ -83,9 +94,19 @@ def _axis_data(candidate, mask, directions, horizon, record):
         samples = top + np.linspace(0.10, 0.90, 9)[:, None] * (base - top)
         height, width = mask.shape
         radius = int(np.clip(np.ceil(np.linalg.norm(base - top) * 0.012), 3, 14))
-        if not all(mask[max(0, y - radius):min(height, y + radius + 1),
-                        max(0, x - radius):min(width, x + radius + 1)].any()
-                   for x, y in np.rint(samples).astype(int)):
+        pixels = np.rint(samples).astype(int)
+
+        def near_mask(point, distance):
+            x, y = point
+            return mask[max(0, y - distance):min(height, y + distance + 1),
+                        max(0, x - distance):min(width, x + distance + 1)].any()
+
+        missed = [index for index, point in enumerate(pixels) if not near_mask(point, radius)]
+        # One shallow indent may be a local segmentation error. Longer gaps,
+        # displaced endpoints, and edges outside the mask remain unsupported.
+        if missed and (len(missed) > 1 or missed[0] in (0, len(pixels) - 1)
+                       or not near_mask(pixels[missed[0]], min(18, int(np.ceil(1.6 * radius))))):
+            record["reason"] = "shaft_outside_object_mask"
             return None
         if directions is None:
             return base, top, score, None
@@ -94,8 +115,8 @@ def _axis_data(candidate, mask, directions, horizon, record):
         if abs(sign) < 1e-6:
             return None
         vertical = _angle(base, top, directions["v"], anchor=base)
-        top_residual = _boundary_angle(evidence["top_boundary_segment"], directions)
-        base_residual = _boundary_angle(evidence["base_boundary_segment"], directions)
+        top_residual = _boundary_residual(evidence, "top", directions)
+        base_residual = _boundary_residual(evidence, "base", directions)
     except (KeyError, TypeError, ValueError, OverflowError):
         return None
 

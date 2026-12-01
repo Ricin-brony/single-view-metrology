@@ -137,6 +137,7 @@ class MarkerlessMeasurementTests(unittest.TestCase):
         self.assertEqual(result["status"], "rejected")
         self.assertIsNone(result["measurements"][0]["height_m"])
         self.assertIn("uncertain_common_support", result["measurements"][0]["reason"])
+        self.assertIn("same flat surface", result["suggestion"])
         self.assertFalse(self.replay.exists())
 
     def test_replay_preserves_a_direction_snapped_to_infinity(self):
@@ -173,6 +174,8 @@ class MarkerlessMeasurementTests(unittest.TestCase):
         self.assertIn("edge", errors.getvalue().lower())
         record = json.loads((self.output / "run.json").read_text(encoding="utf-8"))
         self.assertEqual(record["mode"], "markerless")
+        self.assertIn("whole upright edge", record["suggestion"])
+        self.assertIn(record["suggestion"], errors.getvalue())
         self.assertIsNone(record["measurements"][0]["height_m"])
 
     def test_output_paths_cannot_replace_an_input_or_claim_a_replay_directory(self):
@@ -205,6 +208,7 @@ class MarkerlessMeasurementTests(unittest.TestCase):
 
         self.assertEqual(result["status"], "rejected")
         self.assertEqual(result["stage"], "scene_directions")
+        self.assertIn("two floor directions", result["suggestion"])
         self.assertIsNone(result["measurements"][0]["height_m"])
 
     def test_later_rejection_does_not_replace_earlier_successful_replay(self):
