@@ -1,6 +1,6 @@
-# Markerless observation
+# Markerless measurement and observation
 
-The observation command takes an unmarked photo, separate descriptions for a reference and a target, and the known reference height in meters. It resolves the roles, writes their original-size masks, and proposes visible vertical edges with top and base evidence. The geometry stage will use these proposals to estimate height.
+Both commands take a photo, separate descriptions for a reference and a target, and the reference height in meters. The measurement command checks scene directions and shared support before calculating height. The inspection command exports the object masks and edge proposals for diagnosis.
 
 ## Local runtime
 
@@ -21,6 +21,30 @@ hf download facebook/sam2.1-hiera-tiny --revision de431c4043854a71d8101e17995dfe
 [Grounding DINO checkpoint and license](https://huggingface.co/IDEA-Research/grounding-dino-tiny/tree/a2bb814dd30d776dcf7e30523b00659f4f141c71) · [SAM 2.1 checkpoint and license](https://huggingface.co/facebook/sam2.1-hiera-tiny/tree/de431c4043854a71d8101e17995dfe596bf101a5)
 
 Complete checkpoint directories can also be passed with `--detector-model` and `--segmenter-model`. The default `--device auto` uses CUDA when available. Use `--device cpu` to run on CPU explicitly.
+
+## Measure one photo
+
+Run from the repository root. Use two upright objects with visible tops and feet on the same horizontal surface. Include independent straight edges along two horizontal directions and along the vertical. Use `--output` for the result folder and `--save-debug` to export an accepted case for replay.
+
+```powershell
+python -m src.metrology --mode markerless --image data/raw/markerless/2026-12-02-white-board/take-02/image.jpg --reference "right cardboard box" --target "left cardboard box" --reference-height-m 0.2058 --output results/markerless/take-02 --save-debug results/markerless/take-02/replay
+python -m src.metrology --mode manual --input results/markerless/take-02/replay --output results/markerless/take-02/manual-replay
+```
+
+- `run.json` records model metadata, role assignments, edge candidates, scene directions and line residuals, support evidence, selected endpoints, and the final status. The same line cannot serve as both a measurement axis and independent evidence for the vertical. If competing scene fits remain, a rectangular support with four observed sides can corroborate the horizon before the final contact check.
+- `overlay.png` shows the accepted endpoints and recovered geometry. `heights.csv` records a height for accepted runs. Rejections return exit code 1 with an empty height and an explanation.
+- Replay stores the observed line segments and exact fitted vanishing points. The replay uses those points when the source image and lines match. After an edit to the lines, manual mode fits the edited lines again.
+
+### December 2 development photos
+
+The same two role descriptions were used on all 15 full-resolution photos. The right box supplied the 20.58 cm scale. For take 02 the left box measured 30.84 cm against a tape reading of 30.76 cm, an absolute error of about 0.08 cm. The height solver received the reference height only.
+
+| Photos | Accepted | Role ambiguity | Incomplete top or base evidence |
+| --- | ---: | ---: | ---: |
+| No markers in frame (9) | 1 | 6 | 2 |
+| Spare marker board visible in background (6) | 0 | 3 | 3 |
+
+All cases used natural image geometry. The spare board was outside the supporting surface, and marker identification was used only to audit the photos. The cohort uses the same objects and room, and was used during development.
 
 ## Inspect one photo
 
@@ -44,7 +68,7 @@ Use `left chair`, `rightmost bookshelf`, or `chair on the right`. With multiple 
 
 The built-in Chinese noun vocabulary is 椅子、柜子、箱子、纸箱、书架、冰箱、烤箱、桌子、花瓶、小柜、高柜. You can combine these nouns with supported side phrases, for example `左边的椅子` and `右边椅子`. The detector receives longer descriptions outside this vocabulary directly.
 
-The role check also rejects apparent reuse of one instance or one of its parts when at least 95% of the smaller mask overlaps the other. Candidate edges use natural lines and mask evidence around the intersections. A visible cabinet-door edge can end above the floor, so any later height measurement must verify the supporting plane and the meaning of the chosen endpoints.
+The role check also rejects apparent reuse of one instance or one of its parts when at least 95% of the smaller mask overlaps the other. Candidate edges use natural lines and mask evidence around the intersections. A visible cabinet-door edge can end above the floor, so measurement also checks whether the chosen feet contact one shared support surface.
 
 ## Development smoke tests
 

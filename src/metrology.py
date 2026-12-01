@@ -143,6 +143,10 @@ def _fit_scene_geometry(groups, image_shape):
             raise ValueError(f"Cannot estimate {label} direction: {error}") from error
         points[label] = point
         masks[label] = np.asarray(mask, dtype=bool).tolist()
+    return _scene_geometry_from_points(points, masks, image_shape)
+
+
+def _scene_geometry_from_points(points, masks, image_shape):
     ground = ground_vanishing_line(points["h1"], points["h2"])
     focal_length, dot = focal_length_check(points["h1"], points["h2"], image_shape)
     return {
@@ -151,6 +155,25 @@ def _fit_scene_geometry(groups, image_shape):
         "line_inliers": masks,
         "focal_length_check": {"focal_length_px": focal_length, "raw_dot_product": dot},
     }
+
+
+def _read_markerless_replay_geometry(scene, image_checksum, groups, image_shape):
+    path = scene / "markerless_geometry.json"
+    if not path.is_file():
+        return None
+    try:
+        record = json.loads(_read_text(path), parse_constant=_reject_json_constant, parse_float=_read_json_float)
+        if record["image_sha256"] != image_checksum:
+            return None
+        if record["lines_sha256"] != hashlib.sha256((scene / "lines.txt").read_bytes()).hexdigest():
+            return None
+        points = {label: np.asarray(record["vanishing_points"][label], dtype=float) for label in DIRECTIONS}
+        if any(point.shape != (3,) or not np.isfinite(point).all() or not point.any() for point in points.values()):
+            raise ValueError("Vanishing points must have three finite homogeneous coordinates")
+        masks = {label: [True] * len(groups[label]) for label in DIRECTIONS}
+        return _scene_geometry_from_points(points, masks, image_shape)
+    except (KeyError, TypeError, OverflowError, OSError, ValueError) as error:
+        raise ValueError(f"Cannot load markerless_geometry.json: {error}") from error
 
 
 def _pixel_height(reference, target):
@@ -213,7 +236,9 @@ def measure_scene(scene_dir, output_dir, debug_dir=None, mode="manual"):
 
         record["objects"] = {name: np.asarray(points, dtype=float).tolist() for name, points in objects.items()}
         record["line_groups"] = {name: np.asarray(lines, dtype=float).tolist() for name, lines in groups.items()}
-        if mode != "pixel":
+        if mode == "manual":
+            record["geometry"] = _read_markerless_replay_geometry(scene, checksum, groups, image.shape)
+        if mode != "pixel" and record["geometry"] is None:
             record["geometry"] = _fit_scene_geometry(groups, image.shape)
 
         reference = (*objects[reference_id], reference_height)
@@ -246,17 +271,55 @@ def measure_scene(scene_dir, output_dir, debug_dir=None, mode="manual"):
     return record
 
 
-def main(argv=None):
+def main(argv=None, *, markerless_backend_factory=None):
     parser = argparse.ArgumentParser(
         description="Estimate object heights from a photo and a ruler reference."
     )
-    parser.add_argument("--mode", choices=("manual", "auto", "pixel"), default="manual")
-    parser.add_argument("--input", type=Path, required=True, help="Scene directory")
+    parser.add_argument("--mode", choices=("manual", "auto", "pixel", "markerless"), default="manual")
+    parser.add_argument("--input", type=Path, help="Scene directory for manual, auto, or pixel mode")
     parser.add_argument("--output", type=Path, required=True, help="Result directory")
     parser.add_argument("--save-debug", type=Path, help="Write the annotations as a replayable scene")
+    markerless = parser.add_argument_group("markerless photo measurement")
+    markerless.add_argument("--image", type=Path, help="Unmarked input photo")
+    markerless.add_argument("--reference", help="Description of the reference object")
+    markerless.add_argument("--target", help="Description of the target object")
+    markerless.add_argument("--reference-height-m", type=float, help="Known reference height in meters")
+    markerless.add_argument("--device", help="auto, cpu, cuda, or cuda:N")
+    markerless.add_argument("--detector-model", help="Cached detector ID or local checkpoint")
+    markerless.add_argument("--detector-revision")
+    markerless.add_argument("--segmenter-model", help="Cached segmentation model ID or local checkpoint")
+    markerless.add_argument("--segmenter-revision")
     args = parser.parse_args(argv)
+    photo_inputs = {
+        "--image": args.image, "--reference": args.reference, "--target": args.target,
+        "--reference-height-m": args.reference_height_m,
+    }
+    model_options = {name: getattr(args, name) for name in (
+        "device", "detector_model", "detector_revision", "segmenter_model", "segmenter_revision",
+    ) if getattr(args, name) is not None}
+    if args.mode == "markerless":
+        if args.input is not None:
+            parser.error("--mode markerless uses --image in place of --input")
+        missing = [flag for flag, value in photo_inputs.items() if value is None]
+        if missing:
+            parser.error(f"--mode markerless requires {', '.join(missing)}")
+    elif args.input is None:
+        parser.error("--input is required for manual, auto, and pixel modes")
+    elif any(value is not None for value in photo_inputs.values()) or model_options:
+        parser.error("Photo descriptions and model options require --mode markerless")
+
     try:
-        record = measure_scene(args.input, args.output, args.save_debug, args.mode)
+        if args.mode == "markerless":
+            from .markerless_hf import HuggingFaceBackend
+            from .markerless_measure import measure_markerless
+
+            factory = markerless_backend_factory or HuggingFaceBackend
+            record = measure_markerless(
+                args.image, args.reference, args.target, args.reference_height_m, args.output,
+                factory(**model_options), args.save_debug,
+            )
+        else:
+            record = measure_scene(args.input, args.output, args.save_debug, args.mode)
     except (OSError, ValueError) as error:
         print(f"Measurement could not run: {error}", file=sys.stderr)
         return 1
@@ -265,6 +328,8 @@ def main(argv=None):
             if row["status"] == "rejected":
                 print(row["reason"], file=sys.stderr)
         return 1
+    if args.mode == "markerless":
+        print(f"Target height: {record['measurements'][0]['height_m'] * 100:.2f} cm")
     return 0
 
 

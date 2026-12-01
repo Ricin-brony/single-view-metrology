@@ -1,6 +1,7 @@
 """Write measurement summaries, geometry overlays, and replay inputs."""
 
 import csv
+import hashlib
 import json
 from shutil import copyfile
 
@@ -35,10 +36,10 @@ def _draw_ground_line(image, ground):
     _draw_segment(image, start, end, (40, 210, 80), 2)
 
 
-def _label(image, text, point, color):
+def _label(image, text, point, color, scale=1):
     position = _pixel(point)
-    cv2.putText(image, text, position, cv2.FONT_HERSHEY_SIMPLEX, 0.55, (30, 30, 30), 3, cv2.LINE_AA)
-    cv2.putText(image, text, position, cv2.FONT_HERSHEY_SIMPLEX, 0.55, color, 1, cv2.LINE_AA)
+    cv2.putText(image, text, position, cv2.FONT_HERSHEY_SIMPLEX, 0.55 * scale, (30, 30, 30), 3 * scale, cv2.LINE_AA)
+    cv2.putText(image, text, position, cv2.FONT_HERSHEY_SIMPLEX, 0.55 * scale, color, scale, cv2.LINE_AA)
 
 
 def _draw_vanishing_points(image, points):
@@ -52,7 +53,7 @@ def _draw_vanishing_points(image, points):
                 _label(image, label, (location[0] + 8, location[1] - 5), color)
             continue
         start = np.array([110, 56 + index * 34])
-        direction = np.array([x, y])
+        direction = np.array([x, y], dtype=float)
         direction /= np.linalg.norm(direction)
         cv2.arrowedLine(image, _pixel(start), _pixel(start + 34 * direction), color, 2, cv2.LINE_AA)
         _label(image, f"{label} at infinity", (12, start[1] + 14), color)
@@ -74,6 +75,8 @@ def _draw_transferred_height(image, record, reference_points, target_points):
 
 def _overlay(image, record):
     canvas = image.copy()
+    markerless = record["mode"] == "markerless"
+    scale = max(1, min(4, round(canvas.shape[1] / 1100))) if markerless else 1
     geometry = record["geometry"]
     if geometry is not None:
         _draw_ground_line(canvas, geometry["ground_vanishing_line"])
@@ -92,13 +95,16 @@ def _overlay(image, record):
             _draw_transferred_height(canvas, record, objects[reference_id], (base, top))
         display_height = reference["height_m"] if object_id == reference_id else measured
         color = (60, 210, 80) if display_height is not None else (55, 70, 235)
-        _draw_segment(canvas, base, top, color, 3)
+        if markerless and measured is not None:
+            color = (255, 240, 65)
+        _draw_segment(canvas, base, top, color, 3 * scale)
         for point in (base, top):
-            cv2.circle(canvas, _pixel(point), 4, color, -1, cv2.LINE_AA)
-        text = f"{object_id} {display_height * 100:.1f} cm" if display_height is not None else object_id
-        _label(canvas, text, (top[0] + 8, top[1] - 8), color)
+            cv2.circle(canvas, _pixel(point), 4 * scale, color, -1, cv2.LINE_AA)
+        precision = 2 if markerless else 1
+        text = f"{object_id} {display_height * 100:.{precision}f} cm" if display_height is not None else object_id
+        _label(canvas, text, (top[0] + 8 * scale, top[1] - 8 * scale), color, scale)
 
-    _label(canvas, f"{record['mode']}  {record['status']}", (12, 24), (245, 245, 245))
+    _label(canvas, f"{record['mode']}  {record['status']}", (12 * scale, 24 * scale), (245, 245, 245), scale)
     return canvas
 
 
@@ -129,8 +135,21 @@ def write_replay(scene, replay, record):
     replay.mkdir(parents=True, exist_ok=True)
     copyfile(scene / "image.jpg", replay / "image.jpg")
     copyfile(scene / "reference.txt", replay / "reference.txt")
+    write_replay_annotations(replay, record)
+
+
+def write_replay_annotations(replay, record):
+    """Write the object endpoints and observed lines for a manual replay."""
     objects = [f"{object_id} {_format_points(points)}" for object_id, points in record["objects"].items()]
     lines = [f"{_format_points(segment)} {label}"
              for label, segments in record["line_groups"].items() for segment in segments]
     (replay / "objects.txt").write_text("\n".join(objects) + "\n", encoding="utf-8")
-    (replay / "lines.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    line_path = replay / "lines.txt"
+    line_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    if record["mode"] == "markerless":
+        fitted = {
+            "image_sha256": record["source"]["sha256"],
+            "lines_sha256": hashlib.sha256(line_path.read_bytes()).hexdigest(),
+            "vanishing_points": record["geometry"]["vanishing_points"],
+        }
+        (replay / "markerless_geometry.json").write_text(json.dumps(fitted, indent=2) + "\n", encoding="utf-8")

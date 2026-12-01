@@ -1,5 +1,6 @@
 import json
 import unittest
+from unittest.mock import patch
 
 import cv2
 import numpy as np
@@ -89,6 +90,20 @@ class MeasurementEdgeTests(unittest.TestCase):
         self.assertEqual(result["candidates"], [])
         self.assertIsNone(result["selected"])
 
+    def test_tracks_image_contrast_when_line_detector_cannot_link_the_contour(self):
+        corners = ((80, 49), (230, 49), (230, 211), (80, 211))
+        image, true_mask = polygon_scene(corners)
+        image = cv2.GaussianBlur(image, (9, 9), 1.4)
+        mask = cv2.dilate(true_mask.astype(np.uint8), None, iterations=3).astype(bool)
+        with patch("src.markerless_edges.cv2.createLineSegmentDetector") as detector:
+            detector.return_value.detect.return_value = (None, None, None, None)
+            result = locate_measurement_edges(image, mask)
+
+        self.assertEqual(result["status"], "ok", result["message"])
+        for candidate in result["candidates"]:
+            self.assert_edge_endpoints(candidate, ((corners[0], corners[3]), (corners[1], corners[2])))
+            self.assertEqual(candidate["evidence"]["method"], "image_contrast_along_silhouette")
+
     def test_rounded_silhouette_has_no_supported_straight_measurement_edge(self):
         ellipse = np.zeros((260, 340), dtype=np.uint8)
         cv2.ellipse(ellipse, (165, 125), (65, 90), 0, 0, 360, 1, cv2.FILLED)
@@ -132,6 +147,15 @@ class MeasurementEdgeTests(unittest.TestCase):
                 self.assertEqual(result["status"], "insufficient_edge_evidence")
                 self.assertEqual(result["candidates"], [])
                 self.assertIsNone(result["selected"])
+
+    def test_refuses_a_transverse_occlusion_even_if_lsd_misses_its_extension(self):
+        image, visible_mask = polygon_scene(((80, 49), (230, 49), (230, 211), (80, 211)))
+        cv2.rectangle(image, (42, 171), (268, 232), (192, 192, 192), cv2.FILLED)
+        visible_mask[171:] = False
+
+        result = locate_measurement_edges(image, visible_mask)
+
+        self.assertEqual(result["status"], "insufficient_edge_evidence")
 
 
 if __name__ == "__main__":
