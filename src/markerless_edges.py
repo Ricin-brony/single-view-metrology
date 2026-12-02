@@ -159,13 +159,15 @@ def _continues_outside(point, outward, segments, foreground, tolerance, minimum_
     return False
 
 
-def _find_junction(vertical, boundaries, gradient, foreground, near_boundary, tolerance, minimum_arm, *, is_top):
+def _find_junction(vertical, boundaries, gradient, foreground, near_boundary, tolerance, minimum_arm, *, is_top,
+                   acute_base=False):
     inward = vertical.direction if is_top else -vertical.direction
     endpoint_position = 0 if is_top else vertical.length
     best = None
     for boundary in boundaries:
         cross = _cross(vertical.direction, boundary.direction)
-        if abs(cross) < 0.75:
+        acute = abs(cross) < 0.75
+        if acute and (not acute_base or abs(cross) < 0.55):
             continue
         offset = boundary.start - vertical.start
         position = _cross(offset, boundary.direction) / cross
@@ -174,6 +176,9 @@ def _find_junction(vertical, boundaries, gradient, foreground, near_boundary, to
             continue
         boundary_position = _cross(offset, vertical.direction) / cross
         if not -tolerance <= boundary_position <= boundary.length + tolerance:
+            continue
+        if acute and (distance > tolerance
+                      or min(abs(boundary_position), abs(boundary_position - boundary.length)) > tolerance):
             continue
 
         point = vertical.points(position)
@@ -189,7 +194,7 @@ def _find_junction(vertical, boundaries, gradient, foreground, near_boundary, to
                 & _sample(foreground, samples + probe)
                 & ~_sample(foreground, samples - probe)
             ))
-            if mask_support < 0.75:
+            if mask_support < (0.90 if acute else 0.75):
                 continue
 
             # A T-junction can indicate an occlusion. The line detector may
@@ -460,20 +465,33 @@ def _top_face_junction(axis, segments, outline, gradient, foreground, near_bound
 
 
 def _line_candidates(axes, segments, gradient, foreground, near_boundary, near_foreground, origin, tolerance,
-                     minimum_arm, height, *, outline=None):
+                     minimum_arm, height, *, outline=None, recover_acute_base=False):
     candidates = []
     for vertical, fragments in axes:
-        if vertical.direction[1] < 0.70 or vertical.end[1] - vertical.start[1] < max(16, 0.40 * height):
+        axial_span = vertical.end[1] - vertical.start[1]
+        if vertical.direction[1] < 0.70 or axial_span < max(16, 0.40 * height):
             continue
         samples = vertical.points(np.linspace(0, vertical.length, 24))
         if (vertical_support := float(np.mean(_sample(near_foreground, samples)))) < 0.92:
             continue
         base = _find_junction(vertical, segments, gradient, foreground, near_boundary, tolerance, minimum_arm,
                               is_top=False)
-        if base is None:
+        # At strong oblique views the visible bottom rim can project at an
+        # acute angle to the upright. Recover it only for a long silhouette
+        # with an independently located ordinary top junction.
+        boundary_support = float(np.mean(_sample(near_boundary, samples)))
+        if base is None and not (recover_acute_base and axial_span >= 0.65 * height and boundary_support >= 0.92):
             continue
         top = _find_junction(vertical, segments, gradient, foreground, near_boundary, tolerance, minimum_arm,
                              is_top=True)
+        acute_base = base is None
+        if acute_base:
+            if top is None:
+                continue
+            base = _find_junction(vertical, segments, gradient, foreground, near_boundary, tolerance, minimum_arm,
+                                  is_top=False, acute_base=True)
+            if base is None:
+                continue
         top_face = top is None and outline is not None
         if top_face:
             top = _top_face_junction(vertical, segments, outline, gradient, foreground, near_boundary,
@@ -483,7 +501,6 @@ def _line_candidates(axes, segments, gradient, foreground, near_boundary, near_f
         span = base.point[1] - top.point[1]
         if span < max(16, 0.40 * height):
             continue
-        boundary_support = float(np.mean(_sample(near_boundary, samples)))
         score = (top.score + base.score + min(1, span / height) + boundary_support) / 4
         observed_fraction = min(1, sum(fragment.length for fragment in fragments) / vertical.length)
         evidence = {
@@ -495,6 +512,8 @@ def _line_candidates(axes, segments, gradient, foreground, near_boundary, near_f
             "top_boundary_mask_support": top.mask_support,
             "base_boundary_mask_support": base.mask_support,
         }
+        if acute_base:
+            evidence["method"] = "observed_acute_base_corner"
         if top_face:
             evidence["method"] = "observed_top_face_rim"
         if top.second_boundary is not None:
@@ -510,12 +529,14 @@ def _line_candidates(axes, segments, gradient, foreground, near_boundary, near_f
     return candidates
 
 
-def _recover_lines(gray, segments, foreground, near_boundary, near_foreground, origin, tolerance, minimum_arm, height):
+def _recover_lines(gray, segments, foreground, near_boundary, near_foreground, origin, tolerance, minimum_arm, height,
+                   *, recover_acute_base, owned_candidates):
     coarse = _detect_segments(gray, minimum_arm, sampling_step=2)
     detected = segments + coarse
     gradient = _image_gradient(gray, float(np.clip(0.003 * height, 1.45, 2.5)))
-    contour_candidates = _contour_edges(gradient, foreground, near_boundary, detected, origin,
-                                        tolerance, minimum_arm, height)
+    contour_candidates = owned_candidates(_contour_edges(
+        gradient, foreground, near_boundary, detected, origin, tolerance, minimum_arm, height,
+    ))
     if contour_candidates:
         return contour_candidates, detected
     contours, _ = cv2.findContours(foreground, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
@@ -531,9 +552,34 @@ def _recover_lines(gray, segments, foreground, near_boundary, near_foreground, o
             tracked.append(boundary[0])
     axes = [(line, (line,)) for line in detected + tracked]
     axes.extend(_joined_axes(detected, tolerance, height))
-    candidates = _line_candidates(axes, detected + tracked, gradient, foreground, near_boundary, near_foreground,
-                                  origin, tolerance, minimum_arm, height, outline=outline)
+    candidates = owned_candidates(_line_candidates(
+        axes, detected + tracked, gradient, foreground, near_boundary, near_foreground,
+        origin, tolerance, minimum_arm, height, outline=outline,
+    ))
+    if not candidates and recover_acute_base:
+        candidates = owned_candidates(_line_candidates(
+            axes, detected + tracked, gradient, foreground, near_boundary, near_foreground,
+            origin, tolerance, minimum_arm, height, recover_acute_base=True,
+        ))
     return candidates, detected
+
+
+def _borrowed_outline(candidate, near_neighbor_boundary, neighbor_origin, tolerance):
+    top = np.asarray(candidate["top"]) - neighbor_origin
+    base = np.asarray(candidate["base"]) - neighbor_origin
+    axis = base - top
+    length = np.linalg.norm(axis)
+    # Leave room for uncertainty around a real common endpoint. A short
+    # coincident boundary or an adjacent object alone cannot veto the edge.
+    start = max(0.04 * length, 1.5 * tolerance)
+    end = 0.20 * length
+    if end - start < tolerance:
+        return False
+    shaft = top + np.linspace(0.05, 0.95, 33)[:, None] * axis
+    if np.mean(_sample(near_neighbor_boundary, shaft)) < 0.85:
+        return False
+    extension = base + np.linspace(start, end, 33)[:, None] * (axis / length)
+    return np.mean(_sample(near_neighbor_boundary, extension)) >= 0.85
 
 
 def _valid_candidates(candidates, image_bounds):
@@ -673,8 +719,23 @@ def _observed_arm_gap(arm, gap, gradient, tolerance):
     return any(np.any(np.mean(valid & (sign * response >= 2.5), axis=0) >= 0.80) for sign in (-1, 1))
 
 
+def _continuation_inside_other_object(point, away, foreground, other_mask, tolerance, minimum_arm):
+    """Corroborate exclusive mask ownership on both sides of each image arm."""
+    normal = np.array((-away[1], away[0]))
+    radius = float(np.clip(0.5 * tolerance, 3, 8))
+    probes = np.array((-radius, 0, radius))[:, None] * normal
+    # Stay within the same extent examined by the contrast continuation test.
+    distances = np.linspace(1.5 * tolerance, 2 * minimum_arm, 16)
+    for sign, own, neighbor in ((1, foreground, other_mask), (-1, other_mask, foreground)):
+        centers = point + sign * distances[:, None] * away
+        samples = (centers[:, None, :] + probes[None, :, :]).reshape(-1, 2)
+        if not np.all(_sample(own, samples) & ~_sample(neighbor, samples)):
+            return False
+    return True
+
+
 def _connected_boundary_arms(axis, endpoint, segments, gradient, foreground, near_boundary, near_foreground,
-                             tolerance, minimum_arm, *, is_top, observe_top_gap=False):
+                             tolerance, minimum_arm, *, is_top, observe_top_gap=False, other_mask=None):
     inward = axis.direction if is_top else -axis.direction
     direct_gap = 2.5 * tolerance
     maximum_gap = max(direct_gap, 0.065 * axis.length) if is_top else direct_gap
@@ -713,14 +774,18 @@ def _connected_boundary_arms(axis, endpoint, segments, gradient, foreground, nea
             support &= _sample(near_boundary, samples) & ~_sample(foreground, samples - probe)
         if np.mean(support) < 0.82:
             continue
-        if (_continues_outside(point, -away, segments, foreground, tolerance, minimum_arm)
-                or _contrast_continues_outside(point, -away, gradient, foreground, tolerance, minimum_arm)):
-            continue
+        aligned_contrast = _contrast_continues_outside(point, -away, gradient, foreground, tolerance, minimum_arm)
+        if aligned_contrast or _continues_outside(point, -away, segments, foreground, tolerance, minimum_arm):
+            # A nearby parallel line alone can be the other object's silhouette.
+            # Require contrast along the extrapolated arm before checking mask ownership there.
+            if not (is_top and observe_top_gap and other_mask is not None and aligned_contrast
+                    and _continuation_inside_other_object(point, away, foreground, other_mask, tolerance, minimum_arm)):
+                continue
         yield segment
 
 
 def _record_boundary_arms(candidate, segments, gradient, foreground, near_boundary, near_foreground, origin,
-                          tolerance, minimum_arm, coarse_segments, coarse_gradient):
+                          tolerance, minimum_arm, coarse_segments, coarse_gradient, other_mask):
     evidence = candidate["evidence"]
     axis = _Segment(np.asarray(candidate["top"]) - origin, np.asarray(candidate["base"]) - origin)
     for side, endpoint in (("top", axis.start), ("base", axis.end)):
@@ -741,9 +806,12 @@ def _record_boundary_arms(candidate, segments, gradient, foreground, near_bounda
             longest_arm = max(np.linalg.norm(np.subtract(points[1], points[0])) for points in arms)
             if (side == "top" and coarse_segments and longest_arm < 0.30 * axis.length
                     and _sample(near_boundary, endpoint[None, :])[0]):
+                outline_samples = axis.points(np.linspace(0.10, 0.90, 20) * axis.length)
+                exterior_axis = np.mean(_sample(near_boundary, outline_samples)) >= 0.90
                 observed = _connected_boundary_arms(
                     axis, endpoint, coarse_segments, coarse_gradient, foreground, near_boundary, near_foreground,
                     tolerance, minimum_arm, is_top=True, observe_top_gap=True,
+                    other_mask=other_mask if exterior_axis else None,
                 )
                 for arm in sorted(observed, key=lambda segment: -segment.length):
                     if any(abs(_cross(direction, arm.direction)) < 0.04 for direction in directions):
@@ -755,12 +823,16 @@ def _record_boundary_arms(candidate, segments, gradient, foreground, near_bounda
         evidence[f"{side}_boundary_segments"] = arms
 
 
-def locate_measurement_edges(image: NDArray[np.uint8], mask: NDArray[np.bool_]) -> dict:
+def locate_measurement_edges(
+    image: NDArray[np.uint8], mask: NDArray[np.bool_], *, other_mask: NDArray[np.bool_] | None = None,
+) -> dict:
     """Return ranked line intersections in full-image coordinates as JSON data.
 
     The input is a BGR image and the full-image mask for one object. Each
     candidate joins a supported top and base of a common image line. The
     evidence retains the observed image segments or fitted contrast traces.
+    An optional mask of a separate observed object helps identify borrowed
+    silhouettes and corroborate ownership when collecting supplemental top arms.
     `selected` is the first ranked candidate. A global vertical direction and
     a common supporting plane still need to be checked before using the pair.
     """
@@ -768,6 +840,9 @@ def locate_measurement_edges(image: NDArray[np.uint8], mask: NDArray[np.bool_]) 
             or image.dtype != np.uint8 or image.size == 0 or not isinstance(mask, np.ndarray)
             or mask.shape != image.shape[:2] or mask.dtype != np.bool_):
         return _failure("invalid_input", "Provide a uint8 BGR image and a matching boolean object mask.")
+    if other_mask is not None and (not isinstance(other_mask, np.ndarray) or other_mask.shape != mask.shape
+                                   or other_mask.dtype != np.bool_):
+        return _failure("invalid_input", "Provide a matching boolean mask for the other object.")
     if not mask.any():
         return _failure("insufficient_edge_evidence", "The object mask contains no foreground.")
 
@@ -784,7 +859,26 @@ def locate_measurement_edges(image: NDArray[np.uint8], mask: NDArray[np.bool_]) 
     x0, y0 = max(0, left - padding), max(0, top - padding)
     x1, y1 = min(image_width, left + width + padding), min(image_height, top + height + padding)
     foreground = foreground[y0:y1, x0:x1]
+    other_foreground = None if other_mask is None else other_mask[y0:y1, x0:x1]
     origin = np.array((x0, y0))
+    near_neighbor_boundary = None
+    if other_mask is not None:
+        extension = ceil(0.20 * height)
+        neighbor_left = max(0, x0 - extension)
+        neighbor_right = min(image_width, x1 + extension)
+        neighbor_bottom = min(image_height, y1 + extension)
+        neighbor = other_mask[y0:neighbor_bottom, neighbor_left:neighbor_right].astype(np.uint8)
+        if neighbor.any():
+            neighbor_origin = np.array((neighbor_left, y0))
+            neighbor_boundary = neighbor - cv2.erode(neighbor, None)
+            near_neighbor_boundary = cv2.distanceTransform(1 - neighbor_boundary, cv2.DIST_L2, 5) <= tolerance
+
+    def owned_candidates(candidates):
+        if near_neighbor_boundary is None:
+            return candidates
+        return [candidate for candidate in candidates
+                if not _borrowed_outline(candidate, near_neighbor_boundary, neighbor_origin, tolerance)]
+
     gray = cv2.cvtColor(image[y0:y1, x0:x1], cv2.COLOR_BGR2GRAY)
     segments = _detect_segments(gray, minimum_arm)
 
@@ -798,14 +892,15 @@ def locate_measurement_edges(image: NDArray[np.uint8], mask: NDArray[np.bool_]) 
     image_bounds = np.array((image_width, image_height))
     candidates = _line_candidates(axes, segments, gradient, foreground, near_boundary, near_foreground,
                                   origin, tolerance, minimum_arm, height)
-    candidates = _valid_candidates(candidates, image_bounds)
+    candidates = owned_candidates(_valid_candidates(candidates, image_bounds))
     if not candidates:
         candidates = _contour_edges(gradient, foreground, near_boundary, segments, origin, tolerance, minimum_arm, height)
-        candidates = _valid_candidates(candidates, image_bounds)
+        candidates = owned_candidates(_valid_candidates(candidates, image_bounds))
     maximum_span = max((candidate["base"][1] - candidate["top"][1] for candidate in candidates), default=0)
     if not candidates or (height >= 400 and maximum_span < 0.55 * height):
         recovered, segments = _recover_lines(gray, segments, foreground, near_boundary, near_foreground, origin,
-                                             tolerance, minimum_arm, height)
+                                             tolerance, minimum_arm, height, recover_acute_base=not candidates,
+                                             owned_candidates=owned_candidates)
         recovered = _valid_candidates(recovered, image_bounds)
         if candidates:
             # Short initial edges can arise where another object covers a
@@ -821,6 +916,7 @@ def locate_measurement_edges(image: NDArray[np.uint8], mask: NDArray[np.bool_]) 
         )
     candidates, ambiguous = _reconcile_overlapping_corners(candidates, segments, gradient, foreground, near_boundary,
                                                           origin, tolerance, width)
+    candidates = owned_candidates(candidates)
     if not candidates:
         return _failure("insufficient_edge_evidence", "The photo does not resolve the front top and base of one edge.")
     candidates.sort(key=lambda candidate: (-candidate["score"], candidate["base"], candidate["top"]))
@@ -838,7 +934,7 @@ def locate_measurement_edges(image: NDArray[np.uint8], mask: NDArray[np.bool_]) 
         if any(np.max(np.linalg.norm(previous - pair, axis=1)) <= separation for previous in points):
             continue
         _record_boundary_arms(candidate, segments, gradient, foreground, near_boundary, near_foreground,
-                              origin, tolerance, minimum_arm, coarse_segments, coarse_gradient)
+                              origin, tolerance, minimum_arm, coarse_segments, coarse_gradient, other_foreground)
         distinct.append(candidate)
         points.append(pair)
     return {

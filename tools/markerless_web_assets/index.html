@@ -1,0 +1,114 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>单视图测高</title>
+  <link rel="stylesheet" href="/styles.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <header class="app-header">
+    <div class="container masthead">
+      <div class="app-brand">
+        <span class="brand-mark" aria-hidden="true"></span>
+        <div>
+          <p class="eyebrow">无标记测量</p>
+          <h1>单视图测高</h1>
+        </div>
+      </div>
+      <span class="local-status">本地运行</span>
+    </div>
+  </header>
+  <p class="visually-hidden" id="result-announcement" role="status"></p>
+
+  <main class="container workspace">
+    <section class="panel photo-panel" aria-labelledby="photo-title">
+      <div class="panel-bar">
+        <h2 id="photo-title">照片</h2>
+        <div class="view-switch" id="view-switch" aria-label="照片视图" hidden>
+          <button type="button" id="original-view" class="switch-button" aria-pressed="true">原图</button>
+          <button type="button" id="overlay-view" class="switch-button" aria-pressed="false">测量标注</button>
+        </div>
+      </div>
+      <input class="visually-hidden" id="photo-input" type="file" accept="image/jpeg,image/png,image/webp" aria-describedby="photo-instruction photo-formats">
+      <div class="photo-stage" id="photo-stage">
+        <div class="upload-state" id="upload-state">
+          <span class="frame-mark" aria-hidden="true"><span></span></span>
+          <p id="photo-instruction">将照片拖到这里</p>
+          <label for="photo-input" class="button upload-button">选择照片</label>
+          <p id="photo-formats" class="file-formats">JPEG / PNG / WebP</p>
+        </div>
+        <img id="photo-preview" class="photo-preview" alt="所选的原始照片" hidden>
+      </div>
+      <div class="photo-footer" id="photo-footer" hidden>
+        <div class="file-info">
+          <span class="file-name" id="file-name"></span>
+          <span class="file-size" id="file-size"></span>
+        </div>
+        <button class="button button-quiet" type="button" id="change-photo">更换照片</button>
+      </div>
+    </section>
+
+    <div class="measurement-rail">
+      <section class="panel controls" aria-labelledby="form-title">
+        <div class="section-heading">
+          <h2 id="form-title">测量设置</h2>
+          <p>让两个物体的顶端和落地点都出现在照片中。</p>
+        </div>
+        <form id="measurement-form">
+          <fieldset id="measurement-fields">
+            <div class="field">
+              <label for="reference"><span class="role-dot reference-dot" aria-hidden="true"></span>参考物描述</label>
+              <input id="reference" name="reference" type="text" placeholder="例如 右边的纸箱" required>
+            </div>
+            <div class="field">
+              <label for="reference-height">参考物实测高度</label>
+              <div class="number-field">
+                <input id="reference-height" name="reference_height_cm" type="number" min="0" step="any" inputmode="decimal" aria-describedby="height-unit" required>
+                <span class="number-unit" aria-hidden="true">cm</span>
+              </div>
+              <span id="height-unit" class="visually-hidden">厘米</span>
+            </div>
+            <div class="field">
+              <label for="target"><span class="role-dot target-dot" aria-hidden="true"></span>待测物描述</label>
+              <input id="target" name="target" type="text" placeholder="例如 左边的纸箱" required>
+            </div>
+          </fieldset>
+          <div class="form-actions">
+            <button type="submit" class="button button-primary" id="measure-button">开始测量</button>
+            <button type="reset" class="button button-outline" id="reset-button">清空</button>
+          </div>
+        </form>
+        <div class="busy-status" id="busy-status" role="status" hidden>
+          <span class="spinner" aria-hidden="true"></span>
+          正在检测物体并计算高度…
+        </div>
+        <p class="error-box" id="error-box" role="alert" hidden></p>
+      </section>
+
+      <section class="panel result-panel" id="result-panel" aria-labelledby="result-title" hidden>
+        <div class="result-header">
+          <h2 id="result-title">测量结果</h2>
+          <span class="result-status" id="result-status"></span>
+        </div>
+        <div class="result-body">
+          <div id="height-result" hidden>
+            <p class="result-label">待测物高度</p>
+            <p class="height-value"><span id="height-value"></span><span class="result-unit">cm</span></p>
+            <p class="result-object" id="result-object"></p>
+          </div>
+          <div class="rejection" id="rejection" hidden>
+            <p id="rejection-reason"></p>
+            <p class="result-suggestion" id="result-suggestion" hidden></p>
+          </div>
+        </div>
+        <div class="download-actions" aria-label="下载测量记录">
+          <button class="button button-outline" id="download-json" type="button">下载 JSON</button>
+          <button class="button button-outline" id="download-csv" type="button">下载 CSV</button>
+        </div>
+      </section>
+    </div>
+  </main>
+</body>
+</html>

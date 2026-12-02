@@ -271,22 +271,40 @@ def _same_support(first, second):
     return intersection >= 0.95 * union
 
 
-def _assess_surface(image, backend, query, kind, detection, masks, eligible, directions, pad):
-    diagnostics = {}
+def _assess_surface(image, backend, query, kind, detection, masks, eligible, directions, pad, *, refine=False):
     try:
         surface = backend.segment(image, detection.box)
     except BackendUnavailableError as error:
-        return _result("support_backend_unavailable", f"Surface segmentation is unavailable. {error}", diagnostics), None
+        return _result("support_backend_unavailable", f"Surface segmentation is unavailable. {error}", {}), None
     except (RuntimeError, ValueError) as error:
-        return _result("support_backend_error", f"Surface segmentation failed. {error}", diagnostics), None
-    if (not isinstance(surface, np.ndarray) or surface.shape != image.shape[:2]
-            or surface.dtype != np.bool_ or not surface.any()):
+        return _result("support_backend_error", f"Surface segmentation failed. {error}", {}), None
+    result = _assess_surface_mask(surface, query, kind, detection, masks, eligible, directions, pad)
+    if refine and result[0]["reason"] == "uncertain_common_support":
+        repaired = _refine_surface(image, backend, query, kind, detection, masks, eligible, directions, pad,
+                                   surface, result[0]["diagnostics"]["roles"])
+        if repaired is not None:
+            return repaired
+    return result
+
+
+def _usable_surface(surface, shape):
+    return isinstance(surface, np.ndarray) and surface.shape == shape and surface.dtype == np.bool_ and surface.any()
+
+
+def _visible_components(surface, object_mask):
+    visible = surface & ~object_mask
+    _, labels, stats, _ = cv2.connectedComponentsWithStats(visible.astype(np.uint8), connectivity=4)
+    return labels, stats[:, cv2.CC_STAT_AREA]
+
+
+def _assess_surface_mask(surface, query, kind, detection, masks, eligible, directions, pad):
+    diagnostics = {}
+    if not _usable_surface(surface, masks["reference"].shape):
         reason = "invalid_floor_mask" if kind == "floor" else "invalid_surface_mask"
         return _result(reason, "The segmenter returned no usable support mask.", diagnostics), None
 
     object_mask = masks["reference"] | masks["target"]
-    visible = surface & ~object_mask
-    _, labels, stats, _ = cv2.connectedComponentsWithStats(visible.astype(np.uint8), connectivity=4)
+    labels, areas = _visible_components(surface, object_mask)
     supported = {role: {} for role in ROLES}
     diagnostics["roles"] = {role: {} for role in ROLES}
     for role, axes in eligible.items():
@@ -305,7 +323,7 @@ def _assess_surface(image, backend, query, kind, detection, masks, eligible, dir
             if not _box_neighbors_foot(detection.box, base, pad):
                 record["reason"] = "outside_detected_surface_box"
                 continue
-            contacts = _surface_contacts(labels, stats[:, cv2.CC_STAT_AREA], base, top)
+            contacts = _surface_contacts(labels, areas, base, top)
             record["contacts"] = [{"component": label, **evidence} for label, evidence in contacts.items()]
             record["reason"] = "surface_contact" if contacts else "no_surface_contact"
             for label in contacts:
@@ -342,6 +360,61 @@ def _assess_surface(image, backend, query, kind, detection, masks, eligible, dir
     ), component_mask
 
 
+def _interior_point(mask):
+    distance = cv2.distanceTransform(mask.astype(np.uint8), cv2.DIST_L2, 5)
+    _, radius, _, point = cv2.minMaxLoc(distance)
+    return point if radius >= 3 else None
+
+
+def _refine_surface(image, backend, query, kind, detection, masks, eligible, directions, pad, original, roles):
+    reasons = [{axis["reason"] for axis in roles[role].values()} for role in ROLES]
+    touching = ["surface_contact" in evidence for evidence in reasons]
+    if sum(touching) != 1 or "no_surface_contact" not in reasons[touching.index(False)]:
+        return None
+
+    contacts = {contact["component"] for axes in roles.values() for axis in axes.values()
+                for contact in axis.get("contacts", ())}
+    if len(contacts) != 1:
+        return None
+    component_id, = contacts
+    labels, areas = _visible_components(original, masks["reference"] | masks["target"])
+    witnessed = labels == component_id
+    other = areas >= max(16, _MIN_SURFACE_COMPONENT_FRACTION * labels.size)
+    other[[0, component_id]] = False
+    other_supports = other[labels]
+
+    # Prompt from the original contact component, away from its boundary
+    # and independent of the disputed foot. Never bridge another component.
+    positive = _interior_point(witnessed)
+    negatives = tuple(_interior_point(masks[role]) for role in ROLES)
+    if positive is None or not _box_neighbors_foot(detection.box, positive, 0) or None in negatives:
+        return None
+    try:
+        predictions = backend.segment_support(image, detection.box, (positive,), negatives)
+    except BackendUnavailableError as error:
+        return _result("support_backend_unavailable", f"Surface refinement is unavailable. {error}", {}), None
+    except (RuntimeError, TypeError, ValueError) as error:
+        return _result("support_backend_error", f"Surface refinement failed. {error}", {}), None
+    if not isinstance(predictions, (tuple, list)):
+        return _result("support_backend_error", "Surface refinement returned no usable mask candidates.", {}), None
+    verified = []
+    for surface in predictions[:3]:
+        if not _usable_surface(surface, original.shape) or not _same_support(original, surface):
+            continue
+        result, component = _assess_surface_mask(surface, query, kind, detection, masks, eligible, directions, pad)
+        if (result["status"] == "ok" and _same_support(component, witnessed)
+                and not np.any(component & other_supports)):
+            verified.append((result, component))
+    if not verified:
+        return None
+    result, component = verified[0]
+    if any(other["objects"] != result["objects"] or not _same_support(component, mask) for other, mask in verified[1:]):
+        diagnostics = {"verified_hypothesis_count": len(verified)}
+        return _result("ambiguous_support_detection", "Point-prompted support masks disagree.", diagnostics), None
+    result["diagnostics"]["support_mask_source"] = "box_and_points"
+    return result, component
+
+
 def _surface_detections(image, backend, query, kind, eligible, pad):
     raw = backend.detect(image, {"reference": query})
     detections = _validated_detections(raw, image.shape[:2])["reference"]
@@ -363,7 +436,8 @@ def _surface_detections(image, backend, query, kind, eligible, pad):
     return records, plausible
 
 
-def _measure_surface(image, backend, query, kind, masks, eligible, directions, uncertain_high_surfaces, required):
+def _measure_surface(image, backend, query, kind, masks, eligible, directions, uncertain_high_surfaces, required,
+                     *, refine=False):
     diagnostics = {"query": query, "support_type": kind, "candidates": []}
     pad = float(np.clip(0.006 * max(image.shape[:2]), 5, 26))
     try:
@@ -383,9 +457,12 @@ def _measure_surface(image, backend, query, kind, masks, eligible, directions, u
     outcomes = []
     verified = []
     for index, detection in sorted(plausible, key=lambda entry: -entry[1].score):
-        result, component = _assess_surface(image, backend, query, kind, detection, masks, eligible, directions, pad)
+        result, component = _assess_surface(image, backend, query, kind, detection, masks, eligible, directions, pad,
+                                            refine=refine)
         if result["reason"].startswith("support_backend_"):
             return dict(result, diagnostics=diagnostics)
+        if result["reason"] == "ambiguous_support_detection":
+            return dict(result, diagnostics={**diagnostics, **result["diagnostics"]})
         if result["reason"] == "insufficient_support_outline":
             uncertain_high_surfaces.append(component)
         if result["status"] == "ok":
@@ -414,6 +491,19 @@ def _measure_surface(image, backend, query, kind, masks, eligible, directions, u
         index, result = outcomes[0]
     diagnostics.update(result["diagnostics"], selected_surface_candidate_index=index)
     return dict(result, diagnostics=diagnostics)
+
+
+def _retry_surface_masks(image, backend, masks, eligible, directions, attempts):
+    outcomes = []
+    for initial in attempts:
+        kind, query = initial["support_type"], initial["query"]
+        if kind != "floor" and initial["reason"] == "uncertain_common_support":
+            outcomes.append(_measure_surface(image, backend, query, kind, masks, eligible, directions, [], None,
+                                             refine=True))
+    verified = [result for result in outcomes if result["status"] == "ok"]
+    unresolved = any(result["reason"] == "ambiguous_support_detection" or result["reason"].startswith("support_backend_")
+                     for result in outcomes)
+    return verified[0] if len(verified) == 1 and not unresolved else None, outcomes
 
 
 def _support_inputs(image, observation, edge_observations):
@@ -572,6 +662,20 @@ def select_measurement_pair(
         if best is None or best["reason"] == "support_not_detected":
             best = attempt
 
+    if (required_surface is None and best["reason"] == "uncertain_common_support"
+            and callable(getattr(backend, "segment_support", None))
+            and not any(attempt["reason"] == "ambiguous_support_detection" for attempt in diagnostics["surface_attempts"])):
+        recovered, outcomes = _retry_surface_masks(
+            image, backend, masks, eligible, directions, diagnostics["surface_attempts"],
+        )
+        diagnostics["surface_refinement_attempts"] = [
+            {"query": attempt["diagnostics"]["query"], "status": attempt["status"], "reason": attempt["reason"],
+             "message": attempt["message"]}
+            for attempt in outcomes
+        ]
+        if recovered is not None:
+            best = recovered
+
     details = best["diagnostics"]
     for role, indexed in details.get("roles", {}).items():
         roles = diagnostics["roles"][role]
@@ -582,6 +686,8 @@ def select_measurement_pair(
         diagnostics["selected_surface_candidate_index"] = details["selected_surface_candidate_index"]
         diagnostics["shared_surface_component"] = details["shared_surface_component"]
         diagnostics["selected_candidate_indices"] = details["selected_candidate_indices"]
+        if "support_mask_source" in details:
+            diagnostics["support_mask_source"] = details["support_mask_source"]
         if details["support_type"] == "floor":
             diagnostics["shared_floor_component"] = details["shared_surface_component"]
     return dict(best, diagnostics=diagnostics)

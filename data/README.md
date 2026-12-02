@@ -2,6 +2,8 @@
 
 This is the contract for the measurement and replay commands. Generate publishable synthetic examples for development and debugging, and reserve independently captured marker scenes for acceptance.
 
+For unmarked holdout photos, use the [markerless capture and evaluation protocol](../docs/markerless_acceptance.md).
+
 ## Manual and assisted scene files
 
 ```text

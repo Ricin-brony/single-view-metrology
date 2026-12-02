@@ -137,6 +137,79 @@ class MeasurementPairTests(unittest.TestCase):
         self.assertEqual(result["reason"], "observed_common_tabletop")
         self.assertEqual(result["diagnostics"]["support_type"], "tabletop")
 
+    def test_point_prompts_can_recover_a_small_gap_in_a_single_contact_board(self):
+        surfaces = self.rigid_surface("white board", "white board")
+        detection, complete = surfaces["white board"]
+        with_gap = complete.copy()
+        with_gap[90:98, 108:116] = False
+        surfaces["white board"] = detection, with_gap
+
+        class PointBackend(SurfaceBackend):
+            def segment_support(self, image, box, positive_points, negative_points):
+                self.prompts = box, positive_points, negative_points
+                return complete, ~complete
+
+        initial = self.select(SurfaceBackend(surfaces))
+        self.assertEqual(initial["reason"], "uncertain_common_support")
+        backend = PointBackend(surfaces)
+        result = self.select(backend)
+
+        self.assertEqual(result["status"], "ok", result)
+        self.assertEqual(result["objects"], {"reference": [[43, 82], [43, 30]], "target": [[111, 90], [111, 35]]})
+        box, positives, negatives = backend.prompts
+        self.assertEqual(box, detection.box)
+        self.assertEqual(len(positives), 1)
+        self.assertTrue(all(with_gap[y, x] and np.hypot(x - 111, y - 90) > 10 for x, y in positives))
+        self.assertEqual(len(negatives), 2)
+        for role, (x, y) in zip(("reference", "target"), negatives, strict=True):
+            self.assertTrue(getattr(self.observation, role).mask[y, x])
+        self.assertEqual(result["diagnostics"]["surface_refinement_attempts"][0]["reason"], "observed_common_board")
+
+    def test_point_prompts_are_not_used_to_join_disconnected_supports(self):
+        surfaces = self.rigid_surface("white board", "white board")
+        surfaces["white board"][1][:, 65:105] = False
+
+        class PointBackend(SurfaceBackend):
+            def segment_support(self, image, box, positive_points, negative_points):
+                raise AssertionError("two separate contacts are not a segmentation gap")
+
+        self.assertEqual(self.select(PointBackend(surfaces))["status"], "rejected")
+
+    def test_point_prompts_cannot_bridge_another_component_when_one_foot_has_a_gap(self):
+        surfaces = self.rigid_surface("white board", "white board")
+        detection, complete = surfaces["white board"]
+        with_gap = complete.copy()
+        with_gap[:, 75] = False
+        with_gap[90:98, 108:116] = False
+        surfaces["white board"] = detection, with_gap
+
+        class PointBackend(SurfaceBackend):
+            def segment_support(self, image, box, positive_points, negative_points):
+                return (complete,)
+
+        result = self.select(PointBackend(surfaces))
+        self.assertEqual(result["reason"], "uncertain_common_support")
+        self.assertFalse(result["objects"])
+
+    def test_unavailable_point_backend_blocks_acceptance_of_a_competing_support(self):
+        surfaces = self.rigid_surface("white board", "white board")
+        detection, complete = surfaces["white board"]
+        with_gap = complete.copy()
+        with_gap[90:98, 108:116] = False
+        surfaces["white board"] = detection, with_gap
+        surfaces["tabletop"] = Detection((2, 64, 171, 115), 0.84, "tabletop"), with_gap
+
+        class PointBackend(SurfaceBackend):
+            def segment_support(self, image, box, positive_points, negative_points):
+                if box == detection.box:
+                    raise BackendUnavailableError("fixture did not finish the board prompt")
+                return (complete,)
+
+        result = self.select(PointBackend(surfaces))
+        self.assertEqual(result["status"], "rejected")
+        retries = result["diagnostics"]["surface_refinement_attempts"]
+        self.assertEqual(retries[0]["reason"], "support_backend_unavailable")
+
     def test_identifies_board_when_floor_query_detects_the_same_mask(self):
         surfaces = self.rigid_surface("white board", "white board")
         board_detection, board_mask = surfaces["white board"]

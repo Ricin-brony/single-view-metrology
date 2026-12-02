@@ -9,6 +9,8 @@ from unittest.mock import patch
 import cv2
 import numpy as np
 
+from src import markerless_directions
+from src.geometry import ground_vanishing_line, line_through
 from src.markerless import Detection
 from src.markerless_measure import measure_markerless
 from src.metrology import main, measure_scene
@@ -141,6 +143,66 @@ class MarkerlessMeasurementTests(unittest.TestCase):
         self.assertIn("same flat surface", result["suggestion"])
         self.assertFalse(self.replay.exists())
 
+    def test_known_rectangle_supplies_horizontal_directions_with_independent_uprights(self):
+        image, _, lines = manhattan_photo()
+        vertical_only, _, _ = manhattan_photo(include=(1,))
+        perimeter = [lines[0][0], lines[2][0], lines[0][2], lines[2][2]]
+        horizon = ground_vanishing_line(*[
+            np.cross(*[line_through(start, end) for start, end in family])
+            for family in (perimeter[::2], perimeter[1::2])
+        ])
+        role_axes = [[axis] for axis in lines[1][:2]]
+        self.assertEqual(markerless_directions.estimate_scene_directions(vertical_only)["status"], "rejected")
+        result = markerless_directions.fit_verified_support_directions(vertical_only, perimeter, role_axes, horizon)
+        self.assertIsNotNone(result)
+        self.assertEqual(result["line_groups"]["h1"], perimeter[::2])
+        self.assertEqual(result["line_groups"]["h2"], perimeter[1::2])
+        self.assertGreaterEqual(len(result["line_groups"]["v"]), 3)
+        empty = np.full_like(image, 44)
+        self.assertIsNone(markerless_directions.fit_verified_support_directions(empty, perimeter, role_axes, horizon))
+
+        # The known perimeter cannot explain a stronger observed direction
+        # away from its horizon and disjoint from the upright evidence.
+        for index in range(7):
+            x, y = 60 + 75 * index, 70 + 20 * index
+            cv2.line(vertical_only, (x, y), (x + 170, y + 170), (230, 230, 230), 1, cv2.LINE_AA)
+        self.assertIsNone(markerless_directions.fit_verified_support_directions(
+            vertical_only, perimeter, role_axes, horizon,
+        ))
+
+    def test_rectangle_fit_requires_the_same_surface_in_the_final_contact_check(self):
+        rejected = {"status": "rejected", "reason": "scene lines are unresolved", "diagnostics": {},
+                    "geometry": None, "line_groups": {}}
+        contacts = {"status": "rejected", "reason": "uncertain_common_support", "objects": {}, "diagnostics": {}}
+        proposal = {"query": "white board", "support_type": "board", "candidate_index": 0,
+                    "mask": np.ones((480, 640), dtype=bool)}
+        horizon = self.directions["geometry"]["ground_vanishing_line"]
+        perimeter = self.line_groups["h1"] + self.line_groups["h2"]
+        fragments = [[[170, 340], [209, 340]]]
+
+        def find_surfaces(*args, audit):
+            audit["complete"] = True
+            return [proposal]
+
+        with (
+            patch("src.markerless_measure.locate_measurement_edges", side_effect=self.edges),
+            patch("src.markerless_measure.estimate_scene_directions", return_value=rejected) as scene,
+            patch("src.markerless_measure.find_rectangular_support_candidates", side_effect=find_surfaces),
+            patch("src.markerless_measure.estimate_rectangular_support_horizon", return_value={
+                "status": "ok", "ground_vanishing_line": horizon, "perimeter_lines": perimeter,
+                "perimeter_fragments": fragments}),
+            patch("src.markerless_measure.fit_verified_support_directions", return_value=self.directions) as fit,
+            patch("src.markerless_measure.select_measurement_pair", return_value=contacts) as support_check,
+        ):
+            result = measure_markerless(self.image, "cabinet", "crate", 0.2, self.output, DetectedObjects())
+
+        self.assertEqual(result["stage"], "support")
+        self.assertEqual(scene.call_args.kwargs["excluded_axes"], perimeter + fragments)
+        self.assertEqual(fit.call_args.args[1], perimeter)
+        self.assertEqual(fit.call_args.kwargs["excluded_axes"], fragments)
+        self.assertIs(support_check.call_args.kwargs["required_surface"], proposal)
+        self.assertIsNone(result["measurements"][0]["height_m"])
+
     def test_competing_scene_fits_must_agree_on_support_endpoints_and_height(self):
         reference, target = self.points.values()
         target[:] = [[370, 360], [370, 325]]
@@ -228,6 +290,36 @@ class MarkerlessMeasurementTests(unittest.TestCase):
         self.assertIn("whole upright edge", record["suggestion"])
         self.assertIn(record["suggestion"], errors.getvalue())
         self.assertIsNone(record["measurements"][0]["height_m"])
+
+    def test_runtime_error_is_distinct_from_an_evidence_rejection(self):
+        for error, expected in ((cv2.error("Image processing failed"), "opencv_error"),
+                                (OSError("Cannot read local model artifact"), "io_error")):
+            with self.subTest(error=type(error).__name__):
+                with patch("src.markerless_measure.locate_measurement_edges", side_effect=error):
+                    record = measure_markerless(self.image, "cabinet", "crate", 0.2, self.output, DetectedObjects())
+                self.assertEqual(record["status"], "rejected")
+                self.assertEqual(record["stage"], "edges")
+                self.assertEqual(record["technical_failure"], expected)
+                self.assertIsNone(record["measurements"][0]["height_m"])
+                self.assertIsNone(record["suggestion"])
+
+    def test_failed_support_search_is_retained_without_a_proposal(self):
+        rejected = {"status": "rejected", "reason": "Scene directions are ambiguous.",
+                    "diagnostics": {}, "geometry": None, "line_groups": {}}
+
+        def failed_search(*args, audit=None):
+            if audit is not None:
+                audit.update(complete=False, unchecked=[{"query": "white board", "reason": "detection_failed"}])
+            return []
+
+        with (
+            patch("src.markerless_measure.locate_measurement_edges", side_effect=self.edges),
+            patch("src.markerless_measure.estimate_scene_directions", return_value=rejected),
+            patch("src.markerless_measure.find_rectangular_support_candidates", side_effect=failed_search),
+        ):
+            record = measure_markerless(self.image, "cabinet", "crate", 0.2, self.output, DetectedObjects())
+        self.assertFalse(record["support_search"]["complete"])
+        self.assertEqual(record["support_search"]["unchecked"][0]["reason"], "detection_failed")
 
     def test_output_paths_cannot_replace_an_input_or_claim_a_replay_directory(self):
         with self.assertRaisesRegex(ValueError, "overwrite the input image"):

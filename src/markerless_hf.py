@@ -166,22 +166,53 @@ class HuggingFaceBackend:
 
     def segment(self, image: np.ndarray, box: Box) -> np.ndarray:
         """Return one boolean object mask at the full resolution of the BGR image."""
+        return self._segment_masks(image, box, multimask_output=False)[0]
+
+    def segment_support(self, image: np.ndarray, box: Box, positive_points, negative_points) -> tuple[np.ndarray, ...]:
+        """Return up to three masks from one box and foreground/background pixel points."""
+        try:
+            bounds = np.asarray(box, dtype=float)
+            positive, negative = tuple(positive_points), tuple(negative_points)
+            points = np.asarray(positive + negative, dtype=float)
+        except (TypeError, ValueError, OverflowError) as error:
+            raise ValueError("Provide a support box and sequences of xy points.") from error
+        size = np.array(image.shape[:2][::-1])
+        if (bounds.shape != (4,) or not np.isfinite(bounds).all() or np.any(bounds[:2] < 0)
+                or np.any(bounds[2:] > size) or np.any(bounds[:2] >= bounds[2:])):
+            raise ValueError("The support box must be an ordered xyxy rectangle in the scene photo.")
+        if (not positive or points.shape != (len(positive) + len(negative), 2)
+                or not np.isfinite(points).all() or np.any(points < 0) or np.any(points >= size)):
+            raise ValueError("Provide at least one positive support point and keep all xy points in the scene photo.")
+        foreground = points[:len(positive)]
+        if np.any(foreground < bounds[:2]) or np.any(foreground > bounds[2:]):
+            raise ValueError("Positive support points must be inside the support box.")
+        labels = [1] * len(positive) + [0] * len(negative)
+        masks = self._segment_masks(
+            image, tuple(bounds.tolist()), multimask_output=True,
+            input_points=[[points.tolist()]], input_labels=[[labels]],
+        )
+        return tuple(masks[:3])
+
+    def _segment_masks(self, image, box, *, multimask_output, **point_prompt):
         rgb = cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
         if self._segmenter is None:
             self._segmenter = self._load_pair(
                 self._segmenter_model, self._segmenter_revision, "Sam2Processor", "Sam2Model",
             )
         processor, model = self._segmenter
-        inputs = processor(images=rgb, input_boxes=[[list(box)]], return_tensors="pt").to(self._device)
+        inputs = processor(
+            images=rgb, input_boxes=[[list(box)]], return_tensors="pt", **point_prompt,
+        ).to(self._device)
         with self._torch.inference_mode():
-            outputs = model(**inputs, multimask_output=False)
+            outputs = model(**inputs, multimask_output=multimask_output)
             masks = processor.post_process_masks(
                 outputs.pred_masks.cpu(), inputs["original_sizes"].cpu().tolist(), binarize=True,
             )
-        mask = masks[0].cpu().numpy()[0, 0]
-        if mask.shape != image.shape[:2] or mask.dtype != np.bool_:
+        masks = masks[0].cpu().numpy() if len(masks) == 1 else None
+        if (masks is None or masks.ndim != 4 or masks.shape[0] != 1 or masks.shape[1] == 0
+                or masks.shape[2:] != image.shape[:2] or masks.dtype != np.bool_):
             raise RuntimeError("SAM 2 returned a mask with an unexpected size or data type")
-        return mask
+        return masks[0]
 
     def detect_spatial_views(self, image: np.ndarray, description: str, direction: Direction) -> list[SpatialView]:
         """Redetect one phrase in intact images and overlapping side windows."""

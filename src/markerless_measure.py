@@ -12,7 +12,11 @@ import numpy as np
 
 from .geometry import estimate_height
 from .markerless import ROLES, observe_markerless
-from .markerless_directions import estimate_rectangular_support_horizon, estimate_scene_directions
+from .markerless_directions import (
+    estimate_rectangular_support_horizon,
+    estimate_scene_directions,
+    fit_verified_support_directions,
+)
 from .markerless_edges import locate_measurement_edges
 from .markerless_support import find_rectangular_support_candidates, select_measurement_pair
 from .results import write_replay_annotations, write_results
@@ -136,7 +140,10 @@ def _solve(image, record, reference_description, target_description, reference_h
         raise ValueError(observation.message)
 
     record["stage"] = "edges"
-    edges = {role: locate_measurement_edges(image, getattr(observation, role).mask) for role in ROLES}
+    edges = {
+        "reference": locate_measurement_edges(image, observation.reference.mask, other_mask=observation.target.mask),
+        "target": locate_measurement_edges(image, observation.target.mask, other_mask=observation.reference.mask),
+    }
     record["edge_observations"] = edges
     for role, evidence in edges.items():
         if not evidence["candidates"]:
@@ -153,7 +160,7 @@ def _solve(image, record, reference_description, target_description, reference_h
     if directions["status"] != "ok":
         alternatives = directions.get("competing_frames", ())
         support_backend = _SupportObservations(backend) if alternatives else backend
-        surface_search = {} if alternatives else None
+        surface_search = record["support_search"] = {}
         surfaces = find_rectangular_support_candidates(image, observation, edges, support_backend, audit=surface_search)
         board_frames = []
         for surface in surfaces:
@@ -165,10 +172,19 @@ def _solve(image, record, reference_description, target_description, reference_h
                 board_frames.append((surface, outline))
         if len(board_frames) == 1:
             required_surface, outline = board_frames[0]
+            fragments = outline.get("perimeter_fragments", [])
             directions = estimate_scene_directions(
-                image, excluded_axes=outline["perimeter_lines"], required_axis_groups=axis_groups,
+                image, excluded_axes=outline["perimeter_lines"] + fragments, required_axis_groups=axis_groups,
                 required_horizon=outline["ground_vanishing_line"],
             )
+            if (directions["status"] != "ok" and len(surfaces) == 1 and surface_search["complete"]
+                    and not directions["diagnostics"].get("unexplained_direction_line_count")):
+                support_directions = fit_verified_support_directions(
+                    image, outline["perimeter_lines"], axis_groups, outline["ground_vanishing_line"],
+                    excluded_axes=fragments,
+                )
+                if support_directions is not None:
+                    directions = support_directions
         elif not board_frames and len(surfaces) == 1 and len(alternatives) > 1:
             agreement = record["scene_measurement_agreement"] = {"support_search": surface_search}
             if surface_search["complete"]:
@@ -228,7 +244,9 @@ def measure_markerless(
         "reference": {"object_id": "reference", "description": reference_description, "height_m": height_input},
         "target": {"object_id": "target", "description": target_description},
         "interactions": 0, "role_observation": None, "edge_observations": {},
-        "scene_directions": None, "support_horizon_checks": [], "scene_measurement_agreement": None, "support": None,
+        "scene_directions": None, "support_horizon_checks": [], "scene_measurement_agreement": None,
+        "support_search": None, "support": None,
+        "technical_failure": None,
         "objects": {}, "line_groups": {}, "geometry": None,
     }
     image = None
@@ -248,7 +266,11 @@ def measure_markerless(
         result["status"] = record["status"] = "ok"
     except (OSError, ValueError, cv2.error) as error:
         result["reason"] = str(error)
-    record["suggestion"] = _suggestion(record) if record["status"] == "rejected" else None
+        if isinstance(error, OSError):
+            record["technical_failure"] = "io_error"
+        elif isinstance(error, cv2.error):
+            record["technical_failure"] = "opencv_error"
+    record["suggestion"] = _suggestion(record) if record["status"] == "rejected" and not record["technical_failure"] else None
     record["measurements"] = [result]
     record["backend"] = getattr(backend, "metadata", None)
     if debug is not None and record["status"] == "ok":

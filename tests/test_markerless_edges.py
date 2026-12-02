@@ -32,6 +32,19 @@ def interior_crease_scene(left_top_contrast=True):
     return image, outline.astype(bool)
 
 
+def oblique_contact_scene(*, left_side_contrast=False):
+    top, base = (196, 60), (150, 190)
+    image, mask = polygon_scene(((175, 45), top, base, (100, 224), (76, 202), (120, 90)))
+    for vertices, level in (
+        (((175, 45), top, (134, 115), (120, 90)), 151),
+        ((top, base, (100, 224), (134, 115)), 89),
+        # The second side blends into its background in this view.
+        (((120, 90), (134, 115), (100, 224), (76, 202)), 112 if left_side_contrast else 218),
+    ):
+        cv2.fillConvexPoly(image, np.array(vertices, dtype=np.int32), (level,) * 3)
+    return image, mask, top, base
+
+
 class MeasurementEdgeTests(unittest.TestCase):
     def assert_edge_endpoints(self, candidate, expected_pairs, tolerance=3.0):
         self.assertTrue(
@@ -72,6 +85,39 @@ class MeasurementEdgeTests(unittest.TestCase):
                 self.assertEqual(result["status"], "ok", result["message"])
                 for candidate in result["candidates"]:
                     self.assert_edge_endpoints(candidate, ((top_left, base_left), (top_right, base_right)))
+
+    def test_recovers_a_long_silhouette_with_a_foreshortened_base_corner(self):
+        image, mask, top, base = oblique_contact_scene()
+
+        result = locate_measurement_edges(image, mask)
+
+        self.assertEqual(result["status"], "ok", result["message"])
+        matching = [candidate for candidate in result["candidates"] if np.linalg.norm(candidate["top"] - np.asarray(top)) <= 3]
+        self.assertTrue(matching, "The visible foreshortened corner was omitted")
+        for candidate in matching:
+            self.assert_edge_endpoints(candidate, ((top, base),))
+            self.assertEqual(candidate["evidence"]["method"], "observed_acute_base_corner")
+
+    def test_keeps_an_ordinary_edge_when_a_foreshortened_candidate_is_available(self):
+        image, mask, _, _ = oblique_contact_scene(left_side_contrast=True)
+
+        result = locate_measurement_edges(image, mask)
+
+        self.assertEqual(result["status"], "ok", result["message"])
+        self.assertTrue(result["candidates"])
+        for candidate in result["candidates"]:
+            self.assert_edge_endpoints(candidate, (((120, 90), (76, 202)),))
+
+    def test_rejects_an_acute_occlusion_at_the_end_of_a_long_silhouette(self):
+        image, mask, _, _ = oblique_contact_scene()
+        ys, xs = np.ogrid[:mask.shape[0], :mask.shape[1]]
+        occluder = ys >= 178 - 0.68 * (xs - 156)
+        image[occluder] = 46
+
+        result = locate_measurement_edges(image, mask & ~occluder)
+
+        self.assertEqual(result["status"], "insufficient_edge_evidence")
+        self.assertEqual(result["candidates"], [])
 
     def test_recovers_both_ends_of_an_edge_with_a_short_contrast_gap(self):
         image, mask = polygon_scene(((80, 49), (230, 49), (230, 211), (80, 211)))
@@ -181,6 +227,35 @@ class MeasurementEdgeTests(unittest.TestCase):
         self.assert_edge_endpoints(result["selected"], (((183, 142), (199, 335)),))
         self.assertIn("second_top_boundary_segment", result["selected"]["evidence"])
 
+    def test_recovers_an_owned_crease_when_the_neighbor_contour_continues_below_it(self):
+        image, mask = interior_crease_scene()
+        neighbor = np.zeros_like(mask)
+        neighbor[30:377, 27:138] = True
+        image[neighbor] = 63
+        mask &= ~neighbor
+
+        result = locate_measurement_edges(image, mask, other_mask=neighbor)
+
+        self.assertEqual(result["status"], "ok", result["message"])
+        for candidate in result["candidates"]:
+            self.assert_edge_endpoints(candidate, (((183, 142), (199, 335)),))
+
+    def test_neighbor_contour_must_follow_both_the_shaft_and_its_extension(self):
+        left_edge = ((80, 49), (80, 211))
+        for first_row, last_row in ((49, 212), (214, 250)):
+            with self.subTest(neighbor_rows=(first_row, last_row)):
+                image, mask = polygon_scene(((80, 49), (230, 49), (230, 211), (80, 211)))
+                neighbor = np.zeros_like(mask)
+                neighbor[first_row:last_row, 30:80] = True
+
+                result = locate_measurement_edges(image, mask, other_mask=neighbor)
+
+                self.assertEqual(result["status"], "ok", result["message"])
+                left_candidates = [candidate for candidate in result["candidates"] if candidate["top"][0] < 100]
+                self.assertTrue(left_candidates)
+                for candidate in left_candidates:
+                    self.assert_edge_endpoints(candidate, (left_edge,))
+
     def test_exports_observed_arms_connected_to_the_same_base(self):
         image, mask = interior_crease_scene()
 
@@ -217,6 +292,58 @@ class MeasurementEdgeTests(unittest.TestCase):
                 self.assertEqual(bool(candidates), gap_visible)
                 if candidates:
                     self.assertGreater(candidates[0].length, arm.length)
+
+    def test_supplemental_top_arm_distinguishes_neighbor_print_from_its_silhouette(self):
+        mask = np.zeros((760, 1100), dtype=np.uint8)
+        cv2.fillConvexPoly(mask, np.array(((180, 155), (782, 112), (950, 200), (890, 710), (200, 732))), 1)
+        axis = _Segment(np.array((950, 200)), np.array((890, 710)))
+        arm = _Segment(np.array((320, 175)), np.array((867, 197)))
+        y, x = np.indices(mask.shape)
+        above = y <= 200 + (x - 950) * 25 / 630
+        neighbor = (x > 950) & (x < 1080) & (y > 150) & (y < 250)
+        gray = np.full(mask.shape, 205, dtype=np.uint8)
+        gray[mask != 0] = 87
+        gray[above & (mask != 0)] = 154
+        gray[neighbor] = 110
+        gray[above & neighbor] = 235
+        width_with_padding = 1015
+        gradient = _image_gradient(gray[:, :width_with_padding], 2.5)
+
+        for case, other_mask, expected in (
+            ("separate interior stripe", neighbor, True),
+            ("unassigned continuation", None, False),
+            ("one-sided occluding silhouette", neighbor & ~above, False),
+            ("overlapping source masks", neighbor | (mask != 0), False),
+        ):
+            with self.subTest(case=case):
+                cropped_mask = mask[:, :width_with_padding]
+                observed = list(_connected_boundary_arms(
+                    axis, axis.start, (arm,), gradient, cropped_mask, cropped_mask, cropped_mask, 16, 30,
+                    is_top=True, observe_top_gap=True,
+                    other_mask=None if other_mask is None else other_mask[:, :width_with_padding],
+                ))
+                self.assertEqual(bool(observed), expected)
+
+    def test_supplemental_top_arm_rejects_a_parallel_neighbor_silhouette(self):
+        mask = np.zeros((760, 1015), dtype=np.uint8)
+        cv2.fillConvexPoly(mask, np.array(((180, 155), (782, 112), (950, 200), (890, 710), (200, 732))), 1)
+        axis = _Segment(np.array((950, 200)), np.array((890, 710)))
+        arm = _Segment(np.array((320, 175)), np.array((867, 197)))
+        y, x = np.indices(mask.shape)
+        rim = 200 + (x - 950) * 25 / 630
+        neighbor = (x > 950) & (y > 150) & (y <= rim + 10)
+        outline = _Segment(np.array((952, 210)), np.array((1014, 212.5)))
+        gray = np.full(mask.shape, 205, dtype=np.uint8)
+        gray[mask != 0] = 87
+        gray[(y <= rim) & (mask != 0)] = 154
+        gray[neighbor] = 110
+
+        arms = list(_connected_boundary_arms(
+            axis, axis.start, (arm, outline), _image_gradient(gray, 2.5), mask, mask, mask, 16, 30,
+            is_top=True, observe_top_gap=True, other_mask=neighbor,
+        ))
+
+        self.assertEqual(arms, [])
 
     def test_an_interior_crease_with_one_top_arm_lacks_a_complete_corner(self):
         image, mask = interior_crease_scene(left_top_contrast=False)

@@ -44,6 +44,40 @@ def manhattan_photo(yaw=28, pitch=-14, roll=6, *, include=(0, 1, 2)):
     return image, camera, segments
 
 
+def photo_with_upright_clutter(seed):
+    image, camera, _ = manhattan_photo(yaw=13, pitch=-20, roll=0, include=())
+    center = np.array((480, 360))
+    rng = np.random.default_rng(seed)
+
+    def segment(anchor, direction, half_length):
+        ray = 6 * np.r_[(np.asarray(anchor) - center) / 700, 1]
+        endpoints = ray + np.array((-1, 1))[:, None] * half_length * direction
+        return 700 * endpoints[:, :2] / endpoints[:, 2:3] + center
+
+    def draw(anchor, direction, half_length, intensity):
+        start, end = np.rint(segment(anchor, direction, half_length)).astype(int)
+        cv2.line(image, tuple(start), tuple(end), (intensity,) * 3, 1, cv2.LINE_AA)
+
+    uprights = [(x, y) for x in (250, 480, 650, 830) for y in (115, 250, 415, 560)]
+    anchors = (
+        [(200, y) for y in range(100, 670, 95)],
+        rng.permutation(uprights)[:12],
+        [(410, 120), (530, 325), (730, 505)],
+    )
+    for index, family in enumerate(anchors):
+        for anchor in family:
+            draw(anchor, camera[:, index], 0.46 if index == 2 else 0.60, 225)
+    # In a scene rich in upright detail, variants of a strong direction
+    # can outrank the three independent edges of the quieter direction.
+    for _ in range(24):
+        anchor = rng.uniform((290, 70), (880, 630))
+        direction = camera[:, 1] + rng.uniform(-0.20, 0.20, 3)
+        draw(anchor, direction, rng.uniform(0.39, 0.65), 155)
+
+    axes = [(segment(anchor, camera[:, 1], 0.50),) for anchor in ((170, 550), (800, 470))]
+    return image, camera, axes
+
+
 class SceneDirectionTests(unittest.TestCase):
     def assert_matches_camera(self, result, image, expected):
         self.assertEqual(result["status"], "ok", result["reason"])
@@ -223,6 +257,28 @@ class SceneDirectionTests(unittest.TestCase):
         self.assertEqual(result["status"], "rejected")
         self.assertIsNone(result["geometry"])
 
+    def test_role_axes_corroborate_a_frame_with_a_sparsely_observed_direction(self):
+        image, camera, axes = photo_with_upright_clutter(25)
+
+        result = estimate_scene_directions(image, required_axis_groups=axes)
+
+        self.assertEqual(result["status"], "ok", result["reason"])
+        points = result["geometry"]["vanishing_points"]
+        ordered = (points["h1"], points["h2"], points["v"])
+        fitted = np.array([((x - 480 * w) / 700, (y - 360 * w) / 700, w) for x, y, w in ordered])
+        agreement = np.abs((fitted / np.linalg.norm(fitted, axis=1)[:, None]) @ camera)
+        self.assertGreater(agreement[:2, 0].max(), np.cos(np.deg2rad(3)))
+        self.assertGreater(agreement[:2, 2].max(), np.cos(np.deg2rad(3)))
+        self.assertGreater(agreement[2, 1], np.cos(np.deg2rad(1)))
+
+    def test_wider_search_does_not_accept_an_approximate_clutter_frame(self):
+        image, _, axes = photo_with_upright_clutter(3)
+
+        result = estimate_scene_directions(image, required_axis_groups=axes)
+
+        self.assertEqual(result["status"], "rejected")
+        self.assertIsNone(result["geometry"])
+
     def test_role_axes_can_corroborate_vertical_in_a_steep_rolled_view(self):
         image, camera, _ = manhattan_photo(yaw=20, pitch=42, roll=-25)
         center = np.array((480, 360))
@@ -270,6 +326,23 @@ class RectangularSupportHorizonTests(unittest.TestCase):
         image[mask > 0] = (221, 225, 229)
         return image, mask.astype(bool)
 
+    def board_with_partial_bottom_edge(self, intervals):
+        corners = ((200, 260), (760, 260), (850, 540), (110, 540))
+        _, mask = self.board_photo(corners)
+        rows, cols = np.ogrid[:720, :960]
+        visible = np.zeros(960, dtype=bool)
+        for left, right in intervals:
+            visible |= (cols[0] >= left) & (cols[0] <= right)
+        # Blend the background at the board boundary where no image edge
+        # is observed, while keeping the support mask and geometry fixed.
+        fade = np.clip((606 - rows) / 50, 0, 1)
+        fade = fade * fade * (3 - 2 * fade)
+        apron = (rows >= 538) & (cols >= 108) & (cols <= 852) & ~visible
+        values = np.where(apron, 62 + 158 * fade, 62)
+        values[mask] = 220
+        image = cv2.cvtColor(np.rint(values).astype(np.uint8), cv2.COLOR_GRAY2BGR)
+        return image, mask, corners
+
     def test_uses_observed_sides_when_a_rectangle_corner_is_outside_the_photo(self):
         corners = ((110, 295), (540, 160), (800, 361), (510, 776))
         image, mask = self.board_photo(corners)
@@ -293,6 +366,31 @@ class RectangularSupportHorizonTests(unittest.TestCase):
 
         self.assertEqual(result["status"], "rejected")
         self.assertIsNone(result["ground_vanishing_line"])
+
+    def test_distinct_collinear_fragments_supply_measured_coverage_on_one_side(self):
+        image, mask, corners = self.board_with_partial_bottom_edge(((180, 250), (570, 650)))
+
+        result = estimate_rectangular_support_horizon(image, mask)
+
+        self.assertEqual(result["status"], "ok", result["reason"])
+        self.assertEqual(len(result["perimeter_lines"]), 4)
+        self.assertEqual(len(result["perimeter_fragments"]), 1)
+        self.assertAlmostEqual(result["perimeter_fragment_coverage"], 0.20, delta=0.01)
+        lines = [line_through(corners[i], corners[(i + 1) % 4]) for i in range(4)]
+        expected = ground_vanishing_line(np.cross(lines[0], lines[2]), np.cross(lines[1], lines[3]))
+        a, b, c = result["ground_vanishing_line"]
+        for x in (170, 760):
+            self.assertAlmostEqual(-(a * x + c) / b, -(expected[0] * x + expected[2]) / expected[1], delta=6)
+
+    def test_unmeasured_gap_or_duplicate_fragment_does_not_supply_coverage(self):
+        for intervals in (((180, 217), (570, 612)), ((180, 260),), ()):
+            with self.subTest(intervals=intervals):
+                image, mask, _ = self.board_with_partial_bottom_edge(intervals)
+
+                result = estimate_rectangular_support_horizon(image, mask)
+
+                self.assertEqual(result["status"], "rejected")
+                self.assertIsNone(result["ground_vanishing_line"])
 
 
 if __name__ == "__main__":

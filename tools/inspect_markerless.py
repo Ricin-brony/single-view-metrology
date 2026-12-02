@@ -58,10 +58,13 @@ def _write_observation(args, backend):
     observation = observe_markerless(
         image, args.reference, args.target, args.reference_height_m, backend,
     )
-    edge_observations = {
-        role: locate_measurement_edges(image, observed.mask)
-        for role in ROLES if (observed := getattr(observation, role)) is not None
-    }
+    edge_observations = {}
+    for role, other_role in (ROLES, ROLES[::-1]):
+        observed = getattr(observation, role)
+        if observed is not None:
+            other = getattr(observation, other_role)
+            other_mask = None if other is None else other.mask
+            edge_observations[role] = locate_measurement_edges(image, observed.mask, other_mask=other_mask)
     elapsed = perf_counter() - started
     height, width = image.shape[:2]
     record = {

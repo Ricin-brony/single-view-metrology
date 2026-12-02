@@ -6,7 +6,7 @@ from unittest.mock import Mock, patch
 
 import numpy as np
 
-from src.markerless import Detection
+from src.markerless import BackendUnavailableError, Detection
 from src.markerless_hf import HuggingFaceBackend
 
 
@@ -47,31 +47,79 @@ class HuggingFaceBackendTests(unittest.TestCase):
         np.testing.assert_array_equal(calls[0].kwargs["images"][0, 0], [56, 34, 12])
         self.assertEqual(processor.post_process_grounded_object_detection.call_args.kwargs["target_sizes"], [(7, 11)])
 
-    def test_segmentation_uses_the_local_revision_and_returns_a_full_size_mask(self):
+    def _mock_sam(self, masks):
         processor, model_loader = Mock(), Mock()
         inputs = {"original_sizes": Mock()}
         inputs["original_sizes"].cpu.return_value.tolist.return_value = [[7, 11]]
         processor.return_value.to.return_value = inputs
-        mask = np.zeros((7, 11), dtype=bool)
-        mask[2, 8] = True
         processed = Mock()
-        processed.cpu.return_value.numpy.return_value = mask[None, None]
+        processed.cpu.return_value.numpy.return_value = masks
         processor.post_process_masks.return_value = [processed]
         transformer = SimpleNamespace(
             Sam2Processor=Mock(), Sam2Model=model_loader, __version__="test",
         )
         transformer.Sam2Processor.from_pretrained.return_value = processor
         self.modules["transformers"] = transformer
+        return processor, model_loader
+
+    def test_segmentation_uses_the_local_revision_and_returns_a_full_size_mask(self):
+        mask = np.zeros((7, 11), dtype=bool)
+        mask[2, 8] = True
+        processor, model_loader = self._mock_sam(mask[None, None])
         with patch.dict(sys.modules, self.modules):
             observed = self.backend.segment(self.image, (1, 2, 10, 6))
 
         np.testing.assert_array_equal(observed, mask)
         self.assertEqual(observed.dtype, np.bool_)
         self.assertEqual(processor.call_args.kwargs["input_boxes"], [[[1, 2, 10, 6]]])
+        self.assertNotIn("input_points", processor.call_args.kwargs)
+        model = model_loader.from_pretrained.return_value.to.return_value.eval.return_value
+        self.assertFalse(model.call_args.kwargs["multimask_output"])
         self.assertTrue(model_loader.from_pretrained.call_args.kwargs["local_files_only"])
         self.assertTrue(model_loader.from_pretrained.call_args.kwargs["use_safetensors"])
         self.assertEqual(model_loader.from_pretrained.call_args.kwargs["revision"], "test-sam")
         self.assertEqual(self.backend.metadata["device"], "cpu")
+
+    def test_support_masks_use_one_box_and_signed_pixel_prompts(self):
+        masks = np.zeros((3, 7, 11), dtype=bool)
+        masks[:, 3, 5] = True
+        masks[1:, 4, 7] = True
+        masks[2, 4, 8] = True
+        processor, loader = self._mock_sam(masks[None])
+
+        with patch.dict(sys.modules, self.modules):
+            observed = self.backend.segment_support(
+                self.image, (1, 2, 10, 6), np.array(((5.5, 3), (9, 4))), ((0, 1),),
+            )
+
+        self.assertIsInstance(observed, tuple)
+        self.assertEqual(len(observed), 3)
+        for actual, expected in zip(observed, masks, strict=True):
+            self.assertEqual(actual.dtype, np.bool_)
+            np.testing.assert_array_equal(actual, expected)
+        prompt = processor.call_args.kwargs
+        self.assertEqual(prompt["input_boxes"], [[[1, 2, 10, 6]]])
+        self.assertEqual(prompt["input_points"], [[[[5.5, 3.0], [9.0, 4.0], [0.0, 1.0]]]])
+        self.assertTrue(all(type(value) is float for point in prompt["input_points"][0][0] for value in point))
+        self.assertEqual(prompt["input_labels"], [[[1, 1, 0]]])
+        self.assertTrue(all(type(label) is int for label in prompt["input_labels"][0][0]))
+        model = loader.from_pretrained.return_value.to.return_value.eval.return_value
+        self.assertTrue(model.call_args.kwargs["multimask_output"])
+
+    def test_support_segmentation_rejects_an_invalid_prompt_before_model_loading(self):
+        for positive, negative in (((), ()), (((5, 3),), ((11, 2),)), (((0, 1),), ())):
+            with self.subTest(positive=positive, negative=negative):
+                with self.assertRaises(ValueError):
+                    self.backend.segment_support(self.image, (1, 2, 10, 6), positive, negative)
+
+    def test_support_segmentation_reports_malformed_predictions(self):
+        for shape, dtype in (((1, 3, 7, 11), float), ((1, 3, 11, 7), bool)):
+            with self.subTest(shape=shape, dtype=dtype):
+                self._mock_sam(np.zeros(shape, dtype=dtype))
+                with patch.dict(sys.modules, self.modules):
+                    backend = HuggingFaceBackend(device="cpu")
+                    with self.assertRaisesRegex(RuntimeError, "unexpected size or data type"):
+                        backend.segment_support(self.image, (1, 2, 10, 6), ((5, 3),), ())
 
     def test_spatial_views_map_cropped_and_mirrored_boxes_to_original_pixels(self):
         image = np.zeros((7, 20, 3), dtype=np.uint8)
@@ -99,8 +147,10 @@ class HuggingFaceBackendTests(unittest.TestCase):
         self.modules["transformers"] = SimpleNamespace(Sam2Processor=Mock(), Sam2Model=Mock(), __version__="test")
         self.modules["transformers"].Sam2Processor.from_pretrained.side_effect = OSError("missing")
         with patch.dict(sys.modules, self.modules):
-            with self.assertRaisesRegex(RuntimeError, "sam2.1-hiera-tiny.*test-sam.*hf download"):
+            with self.assertRaisesRegex(BackendUnavailableError, "sam2.1-hiera-tiny.*test-sam.*hf download"):
                 self.backend.segment(self.image, (1, 2, 10, 6))
+            with self.assertRaises(BackendUnavailableError):
+                self.backend.segment_support(self.image, (1, 2, 10, 6), ((5, 3),), ())
 
 
 if __name__ == "__main__":

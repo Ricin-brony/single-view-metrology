@@ -14,10 +14,12 @@ _LABELS = ("h1", "h2", "v")
 _MIN_LINES = 3
 _MAX_LINES = 96
 _MAX_GROUPS = 16
+_MAX_ROLE_GROUPS = 3 * _MAX_GROUPS
 _SIN_TOLERANCE = math.sin(math.radians(1.35))
 _SIN_AXIS_TOLERANCE = math.sin(math.radians(2))
 _COS_GEOMETRY_AGREEMENT = math.cos(math.radians(2.5))
 _COS_SUPPORT_HORIZON_AGREEMENT = math.cos(math.radians(1.5))
+_MIN_SUPPORT_SIDE_COVERAGE = 0.14
 
 
 @dataclass(frozen=True, eq=False)
@@ -45,7 +47,7 @@ def _axis_overlap(segments, axes, margin):
     return keep
 
 
-def _extract_lines(image, axes, masks, scale, diagnostics):
+def _measured_lines(image, scale):
     height, width = image.shape[:2]
     gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
     if scale > 1400:
@@ -59,7 +61,12 @@ def _extract_lines(image, axes, masks, scale, diagnostics):
     segments = raw.reshape(-1, 2, 2).astype(float) * (width / gray.shape[1], height / gray.shape[0])
     lengths = np.linalg.norm(segments[:, 1] - segments[:, 0], axis=1)
     eligible = np.flatnonzero(lengths >= max(14, 0.027 * scale))
-    segments = segments[eligible[np.argsort(-lengths[eligible], kind="stable")]]
+    return segments[eligible[np.argsort(-lengths[eligible], kind="stable")]]
+
+
+def _extract_lines(image, axes, masks, scale, diagnostics):
+    height, width = image.shape[:2]
+    segments = _measured_lines(image, scale)
     diagnostics["detected_line_count"] = len(segments)
     margin = max(2.5, 0.0035 * scale)
     keep = _axis_overlap(segments, axes, margin)
@@ -140,7 +147,7 @@ def _fit_direction(segments, data, indices):
     return None
 
 
-def _direction_groups(segments, data):
+def _direction_groups(segments, data, *, max_groups=_MAX_GROUPS):
     equations, midpoints, units, lengths = data
     first, second = np.triu_indices(len(segments), k=1)
     pair_points = np.cross(equations[first], equations[second])
@@ -166,7 +173,7 @@ def _direction_groups(segments, data):
         if len(refined) > len(indices):
             group = _fit_direction(segments, data, refined) or group
         groups.append(group)
-        if len(groups) == _MAX_GROUPS:
+        if len(groups) == max_groups:
             break
     return groups
 
@@ -272,10 +279,11 @@ def _find_frame(groups, segments, data, role_axes, support_horizon):
     return (best, mismatch), (), 0
 
 
-def _unexplained_direction_count(frame, proposals, lengths):
+def _unexplained_direction_count(frame, proposals, lengths, *, evidence_groups=None):
     used = np.unique(np.concatenate([group.indices for group in frame]))
-    minimum_count = max(4, math.ceil(1.25 * min(len(group.indices) for group in frame)))
-    minimum_length = 0.70 * min(np.sum(lengths[group.indices]) for group in frame)
+    evidence = frame if evidence_groups is None else evidence_groups
+    minimum_count = max(4, math.ceil(1.25 * min(len(group.indices) for group in evidence)))
+    minimum_length = 0.70 * min(np.sum(lengths[group.indices]) for group in evidence)
     horizon = _unit_horizon(frame)
     unexplained = [np.setdiff1d(group.indices, used) for group in proposals
                    if abs(horizon @ group.point) > _SIN_AXIS_TOLERANCE]
@@ -374,6 +382,19 @@ def estimate_scene_directions(
     diagnostics["direction_proposal_count"] = len(proposals)
     normalized_axes = tuple((group - center) / scale for group in role_axes)
     selected, competing, unexplained = _find_frame(proposals, segments, data, normalized_axes, support_horizon)
+    if (selected is None and not competing and not unexplained and len(normalized_axes) >= 2
+            and support_horizon is None and len(proposals) == _MAX_GROUPS):
+        # Similar proposals for a strongly observed direction can fill the
+        # first shortlist. Only rescue a frame whose camera model and both
+        # observed axes agree within the line fitting tolerance.
+        proposals = _direction_groups(segments, data, max_groups=_MAX_ROLE_GROUPS)
+        diagnostics["direction_proposal_count"] = len(proposals)
+        retried, _, unexplained = _find_frame(proposals, segments, data, normalized_axes, support_horizon)
+        if retried is not None:
+            frame, orthogonality_error = retried
+            axis_errors = _role_vertical_residuals(frame[2].point, normalized_axes)
+            if max(orthogonality_error, *axis_errors) <= _SIN_TOLERANCE:
+                selected = retried
     diagnostics["unexplained_direction_line_count"] = unexplained
     if unexplained:
         return dict(result, reason="A separate strongly supported direction is unexplained by the proposed scene frame.")
@@ -410,7 +431,7 @@ def _mask_samples(mask, points, scale):
     return inside & mask[y.clip(0, height - 1), x.clip(0, width - 1)].astype(bool)
 
 
-def _support_perimeter_lines(image, mask):
+def _support_boundary_witnesses(mask):
     height, width = mask.shape
     scale = max(height, width)
     downsample = min(1, 1024 / scale)
@@ -420,40 +441,110 @@ def _support_perimeter_lines(image, mask):
     y, x = np.nonzero(foreground[::4, ::4])
     board = np.column_stack((x, y)) * 4 / factors
     if not len(board):
-        return []
+        return None
     radius = math.ceil(0.007 * max(size))
     kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * radius + 1,) * 2)
     boundary = cv2.dilate(foreground - cv2.erode(foreground, None), kernel)
+    return foreground, factors, board, board.mean(axis=0), boundary
+
+
+def _observed_support_line(segment, witnesses, image_shape):
+    foreground, factors, board, center, boundary = witnesses
+    height, width = image_shape[:2]
+    scale = max(height, width)
     margin = max(3, 0.0045 * scale)
     far_border = np.array((width, height)) - margin
-    center = board.mean(axis=0)
+    if np.any(np.all(segment < margin, axis=0)) or np.any(np.all(segment > far_border, axis=0)):
+        return None
+    start, end = segment
+    delta = end - start
+    normal = np.array((-delta[1], delta[0])) / np.linalg.norm(delta)
+    if (center - start) @ normal < 0:
+        normal = -normal
+    samples = start + np.linspace(0.06, 0.94, 24)[:, None] * delta
+    if np.mean(_mask_samples(boundary, samples, factors)) < 0.78:
+        return None
+    probe = normal * max(6, 0.0085 * scale)
+    interior = _mask_samples(foreground, samples + probe, factors)
+    exterior = ~_mask_samples(foreground, samples - probe, factors)
+    if np.mean(interior & exterior) < 0.70:
+        return None
+    # Most board pixels must lie on the inner side even when this fragment
+    # is local. This excludes lines made by foreground occluders.
+    if np.mean((board - start) @ normal < -margin) > 0.022:
+        return None
+    return np.r_[normal, -start @ normal]
+
+
+def _support_perimeter_lines(image, mask, *, witnesses=None):
+    if witnesses is None:
+        witnesses = _support_boundary_witnesses(mask)
+    if witnesses is None:
+        return []
+    scale = max(image.shape[:2])
+    margin = max(3, 0.0045 * scale)
     sides = []
     for segment in _extract_lines(image, (), (), scale, {}):
-        if np.any(np.all(segment < margin, axis=0)) or np.any(np.all(segment > far_border, axis=0)):
+        line = _observed_support_line(segment, witnesses, image.shape)
+        if line is None:
             continue
-        start, end = segment
-        delta = end - start
-        normal = np.array((-delta[1], delta[0])) / np.linalg.norm(delta)
-        if (center - start) @ normal < 0:
-            normal = -normal
-        samples = start + np.linspace(0.06, 0.94, 24)[:, None] * delta
-        if np.mean(_mask_samples(boundary, samples, factors)) < 0.78:
-            continue
-        probe = normal * max(6, 0.0085 * scale)
-        interior = _mask_samples(foreground, samples + probe, factors)
-        exterior = ~_mask_samples(foreground, samples - probe, factors)
-        if np.mean(interior & exterior) < 0.70:
-            continue
-        # A true side bounds the entire visible board. Edges of occluding
-        # objects normally leave board pixels on both sides of their line.
-        if np.mean((board - start) @ normal < -margin) > 0.022:
-            continue
-        duplicate = any(normal @ line[:2] > math.cos(math.radians(4))
-                        and np.max(np.abs(segment @ line[:2] + line[2])) <= 2 * margin
-                        for line, _ in sides)
+        duplicate = any(line[:2] @ previous[:2] > math.cos(math.radians(4))
+                        and np.max(np.abs(segment @ previous[:2] + previous[2])) <= 2 * margin
+                        for previous, _ in sides)
         if not duplicate:
-            sides.append((np.r_[normal, -start @ normal], segment))
+            sides.append((line, segment))
     return sorted(sides, key=lambda side: math.atan2(side[0][1], side[0][0]))
+
+
+def _covered_length(intervals):
+    covered = 0.0
+    rightmost = -math.inf
+    for left, right in sorted(intervals):
+        covered += max(0.0, right - max(left, rightmost))
+        rightmost = max(rightmost, right)
+    return covered
+
+
+def _support_fragment_coverage(image, witnesses, sides, index, start, end):
+    scale = max(image.shape[:2])
+    corner_margin = max(3, 0.015 * scale)
+    line_margin = max(2.5, 0.0035 * scale)
+    length = float(np.linalg.norm(end - start))
+    tangent = (end - start) / length
+    equations = np.array([line for line, _ in sides])
+
+    def bounded_interval(segment):
+        left, right = np.sort((segment - start) @ tangent)
+        if left < -corner_margin or right > length + corner_margin:
+            return None
+        left, right = max(0.0, float(left)), min(length, float(right))
+        return (left, right) if right > left else None
+
+    original = bounded_interval(sides[index][1])
+    if original is None:
+        return 0.0, []
+    intervals = [original]
+    fragments = []
+    covered = _covered_length(intervals)
+    # Scene line deduplication discards distant collinear fragments. Look
+    # at raw segments here because each still needs its own mask evidence.
+    for segment in _measured_lines(image, scale):
+        delta = segment[1] - segment[0]
+        unit = delta / np.linalg.norm(delta)
+        distances = np.abs(segment @ equations[:, :2].T + equations[:, 2])
+        matches = ((np.abs(equations[:, :2] @ unit) <= _SIN_TOLERANCE)
+                   & (distances.max(axis=0) <= line_margin))
+        if np.flatnonzero(matches).tolist() != [index]:
+            continue
+        interval = bounded_interval(segment)
+        if interval is None or _observed_support_line(segment, witnesses, image.shape) is None:
+            continue
+        combined = _covered_length([*intervals, interval])
+        if combined > covered + 1e-9:
+            intervals.append(interval)
+            fragments.append(segment.tolist())
+            covered = combined
+    return covered / length, fragments
 
 
 def estimate_rectangular_support_horizon(image, support_mask):
@@ -462,6 +553,7 @@ def estimate_rectangular_support_horizon(image, support_mask):
     The mask specifies the support whose rectangular shape is assumed. A
     clipped corner may be interpolated from the visible adjacent sides.
     The picture frame and entirely missing sides never supply measurements.
+    A short side may qualify using the measured union of collinear fragments.
     """
     result = {"status": "rejected", "reason": None, "ground_vanishing_line": None, "perimeter_lines": []}
     if (not isinstance(image, np.ndarray) or image.ndim != 3 or image.shape[2] != 3 or image.dtype != np.uint8
@@ -469,7 +561,8 @@ def estimate_rectangular_support_horizon(image, support_mask):
             or support_mask.shape != image.shape[:2] or support_mask.dtype != np.bool_):
         return dict(result, reason="Provide a uint8 BGR image and a matching boolean support mask.")
     height, width = support_mask.shape
-    sides = _support_perimeter_lines(image, support_mask)
+    witnesses = _support_boundary_witnesses(support_mask)
+    sides = _support_perimeter_lines(image, support_mask, witnesses=witnesses)
     if len(sides) != 4:
         return dict(result, reason="Four distinct rectangular support sides need visible image and mask evidence.")
 
@@ -485,20 +578,97 @@ def estimate_rectangular_support_horizon(image, support_mask):
     if area <= 0 or not 0.60 <= np.count_nonzero(support_mask) / area <= 1.06:
         return dict(result, reason="The observed perimeter has insufficient overlap with the visible support.")
     margin = max(3, 0.015 * max(width, height))
+    short_sides = []
+    coverage_rejection = "An inferred support side is insufficiently observed between its corners."
     for index, (_, segment) in enumerate(sides):
         start, end = corners[index - 1], corners[index]
         length = float(np.linalg.norm(end - start))
         if length <= 0:
             return dict(result, reason="Two support perimeter corners coincide.")
         positions = (segment - start) @ ((end - start) / length)
-        if positions.min() < -margin or positions.max() > length + margin or np.ptp(positions) < 0.14 * length:
-            return dict(result, reason="An inferred support side is insufficiently observed between its corners.")
+        if positions.min() < -margin or positions.max() > length + margin:
+            return dict(result, reason=coverage_rejection)
+        if np.ptp(positions) < _MIN_SUPPORT_SIDE_COVERAGE * length:
+            short_sides.append(index)
+    if len(short_sides) > 1:
+        return dict(result, reason=coverage_rejection)
+    if short_sides:
+        index = short_sides[0]
+        coverage, fragments = _support_fragment_coverage(
+            image, witnesses, sides, index, corners[index - 1], corners[index],
+        )
+        if coverage < _MIN_SUPPORT_SIDE_COVERAGE:
+            return dict(result, reason=coverage_rejection)
+        result.update(perimeter_fragments=fragments, perimeter_fragment_coverage=coverage)
     try:
         horizon = ground_vanishing_line(np.cross(equations[0], equations[2]), np.cross(equations[1], equations[3]))
     except ValueError:
         return dict(result, reason="The support sides do not define two distinct horizontal directions.")
-    return {
-        "status": "ok", "reason": "Four observed rectangle sides corroborate the support horizon.",
-        "ground_vanishing_line": horizon.tolist(),
-        "perimeter_lines": [segment.tolist() for _, segment in sides],
-    }
+    return dict(
+        result, status="ok", reason="Four observed rectangle sides corroborate the support horizon.",
+        ground_vanishing_line=horizon.tolist(), perimeter_lines=[segment.tolist() for _, segment in sides],
+    )
+
+
+def fit_verified_support_directions(image, perimeter, role_axes, horizon, *, excluded_axes=()):
+    """Fit scene geometry from a verified rectangle and independent upright lines.
+
+    The four observed sides must be in cyclic order. The caller verifies the
+    rectangle and binds its support mask to the later contact check.
+    Additional observed fragments are excluded from upright-line evidence.
+    """
+    height, width = image.shape[:2]
+    scale = max(height, width)
+    center = np.array((width / 2, height / 2))
+    perimeter = np.asarray(perimeter, dtype=float)
+    axes = tuple(np.asarray(group, dtype=float) for group in role_axes)
+    diagnostics = {"horizontal_evidence": "verified_support_perimeter"}
+    extra = np.asarray(excluded_axes, dtype=float).reshape(-1, 2, 2)
+    pixels = _extract_lines(image, np.concatenate((perimeter, extra, *axes)), (), scale, diagnostics)
+    if len(pixels) < _MIN_LINES:
+        return None
+    segments = (pixels - center) / scale
+    data = _line_data(segments)
+    proposals = _direction_groups(segments, data)
+    normalized_axes = tuple((group - center) / scale for group in axes)
+
+    all_pixels = np.concatenate((pixels, perimeter))
+    equations, midpoints, _, lengths = _line_data((all_pixels - center) / scale)
+    horizontal = []
+    for index in range(2):
+        indices = len(pixels) + np.array([index, index + 2])
+        point = np.cross(*equations[indices])
+        norm = np.linalg.norm(point)
+        if norm <= 1e-8:
+            return None
+        point /= norm
+        residuals = _residuals(point[None, :], equations, midpoints, lengths)[:, 0]
+        horizontal.append(_Direction(point, indices, residuals))
+
+    horizon = np.asarray(horizon, dtype=float)
+    normalized_horizon = np.r_[scale * horizon[:2], horizon[:2] @ center + horizon[2]]
+    normalized_horizon /= np.linalg.norm(normalized_horizon)
+    if abs(_unit_horizon(horizontal) @ normalized_horizon) < _COS_SUPPORT_HORIZON_AGREEMENT:
+        return None
+    fits = []
+    for vertical in proposals:
+        if np.median(np.abs(data[2][vertical.indices, 1])) < 0.72:
+            continue
+        if any(error > _SIN_AXIS_TOLERANCE for error in _role_vertical_residuals(vertical.point, normalized_axes)):
+            continue
+        frame = (*horizontal, vertical)
+        compatibility = _compatible_rays(frame, minimum_vertical_y=0.55)
+        if compatibility is None or compatibility[1] > math.sin(math.radians(2.5)):
+            continue
+        fits.append((frame, compatibility[1]))
+    if len(fits) != 1:
+        return None
+    frame, error = fits[0]
+    # The verified rectangle has exactly two sides per direction. Judge
+    # unrelated scene evidence against the independently inferred upright.
+    unexplained = _unexplained_direction_count(frame, proposals, lengths, evidence_groups=(frame[2],))
+    if unexplained:
+        return None
+    diagnostics["unexplained_direction_line_count"] = unexplained
+    evidence = _describe_frame(frame, error, all_pixels, image.shape, normalized_axes, normalized_horizon, diagnostics)
+    return dict(evidence, status="ok", reason="Verified support sides and independent upright lines corroborate the scene.")
