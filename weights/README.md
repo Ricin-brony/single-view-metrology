@@ -1,5 +1,5 @@
 # Weights
 
-This project has no trained weights and no downloaded checkpoint.
+ArUco and manually annotated measurement run on CPU using geometry and require no model weights.
 
-Height estimation uses edges, lines, vanishing points, and a projective formula. The `weights/` directory is kept so the assignment item "pretrained models" has an explicit place on the webpage. The README states that testing does not load a file from here.
+The markerless entry uses Grounding DINO and SAM 2.1 checkpoints. Cache the pinned checkpoints locally or pass their directories with `--detector-model` and `--segmenter-model`. Model binaries and local bottle-training artifacts are kept outside the tracked repository. See [markerless runtime setup](../docs/markerless_observation.md#local-runtime).

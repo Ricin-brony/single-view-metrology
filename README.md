@@ -1,24 +1,89 @@
-# 单视图测高：用消失点从一张照片测高度
+# 单视图测高
 
-用一张照片和一件已知高度的参照物，估算另一件竖直物体的实际高度。项目的开发目标是使用无标记照片、两个物体的文字描述和参考高度，自动定位物体并测高。已完成的 ArUco 流程提供可复跑的实拍对照。
+用一张照片和一件已知高度的参考物，估算同一水平支撑面上另一件直立物体的高度。项目提供 ArUco 自动测高、手动标注回放和无标记测高。无标记入口支持命令行和本地网页。三个入口共用射影几何求高，并输出测量高度、标注图及拒测原因。
 
-**当前进度**。ArUco 实拍测试有 11 张成功、1 张拒测。无标记流程在同一批 9 张开发照片上选对了全部纸箱，自动测高由第 4 轮的 5 张增至 7 张。7 张成功图的最大绝对误差约 0.72 cm，卷尺值为 30.76 cm。10 组真实反例均拒测，独立实拍验收待采集。[无标记测高与开发结果](docs/markerless_observation.md#geometry-close-out)
+澳门科技大学计算机视觉课程 CS460 / EIE460 / SE460 自选期末项目。
 
-这是澳门科技大学计算机视觉课程 CS460 / EIE460 / SE460 的自选期末项目。
+## 快速开始与现场演示
 
-## 项目怎么测
+### 1. 在任意电脑上演示自动测高
 
-1. **输入照片和场景配置。** 拍一张摆好纸标的照片，并加载事先保存的纸标编号、用途和参考物实测高度。参照物和待测物都竖直立在同一平面上。
-2. **识别并计算。** 程序从照片里找出 ArUco 纸标的编号和角点。平铺的四张纸标呈矩形，用来估计平面上两个方向的消失点。箱顶和箱脚的纸标提供竖直方向及测量端点。程序用这些透视关系，把参考物的已知高度换算到待测物的位置，从而估算待测高度。待测物的卷尺实测高度只用于验收。[OpenCV ArUco 检测器](https://docs.opencv.org/4.12.0/d2/d1a/classcv_1_1aruco_1_1ArucoDetector.html) · [单视图测高论文](https://www.robots.ox.ac.uk/~vgg/publications/2000/Criminisi00a/)
-3. **输出结果。** 计划输出高度、标有关键点和辅助线的照片，以及质量状态和原因。批量评测会记录误差和失败案例，也会检查角点偏移会怎样影响结果。
+从仓库根目录在 PowerShell 运行。首次安装依赖后，演示可在 CPU 离线运行，只使用仓库内的合成器。已有环境可直接用其 Python 运行最后两条命令。
 
-消失点是现实中同方向的平行线在照片里看起来汇聚的位置。如果它们在画面里仍然平行，就用无穷远方向来表示。水平和俯仰拍摄都用同一套齐次坐标计算。条件合适时，还可以用有限消失点检查焦距。
+```powershell
+python -m venv .venv
+& .\.venv\Scripts\python.exe -m pip install -r requirements.txt
+& .\.venv\Scripts\python.exe -m tools.generate_synthetic --output results/classroom-demo/synthetic
+& .\.venv\Scripts\python.exe -m src.metrology --mode auto --input results/classroom-demo/synthetic/pitched_staggered --output results/classroom-demo/aruco --save-debug results/classroom-demo/aruco/replay
+```
 
-| 模式 | 用户需要做什么 | 用途 |
+打开 `results/classroom-demo/aruco/overlay.png` 和 `heights.csv`。图中参考物高 **20 cm**，目标真值为 **30 cm**。两件箱子前后错开，ArUco 自动结果约 **29.74 cm**，同一组检测端点直接按像素高度比约 **24.60 cm**。在标注图上沿底板消失线讲解参考高度如何转移到目标位置。[动态原理图](#立体动态演示)
+
+在开发电脑上，可以用本地实拍代替合成图。下面一张的卷尺读数为 **30.76 cm**，自动实测 **30.853 cm**。
+
+```powershell
+& .\results\markerless-runtime\.venv\Scripts\python.exe -m src.metrology --mode auto `
+  --input data/raw/recalculation/20.58-30.76/acceptance/a1 --output results/classroom-demo/aruco-real
+Invoke-Item .\results\classroom-demo\aruco-real\overlay.png
+```
+
+### 2. 用本地网页试一张无标记照片
+
+在已装好依赖和两个模型的电脑上，从仓库根目录运行下列命令。命令指向本项目开发电脑现有的 Python 和模型目录。队友可用自己的 Python 和模型目录替换它们。[无标记环境安装与模型下载](docs/markerless_observation.md#local-runtime)
+
+```powershell
+& .\results\markerless-runtime\.venv\Scripts\python.exe -m tools.markerless_web --port 8765 `
+  --detector-model .\results\markerless-runtime\models\dino `
+  --segmenter-model .\results\markerless-runtime\models\sam
+```
+
+浏览器打开 `http://127.0.0.1:8765/`。网页仅监听本机，终端按 `Ctrl+C` 关闭。开发电脑演示使用 `data/raw/markerless/2026-12-02-white-board/take-02/image.jpg`。输入参考物 `right cardboard box`、目标物 `left cardboard box`，参考高度填 **20.58 cm**。这个样例的无标记 CLI 实测 **30.844 cm**，卷尺值 **30.76 cm**。网页填写厘米，CLI 的 `--reference-height-m` 填米。原图在开发电脑本地，队友可使用自己的照片，或直接演示步骤 1 的合成图。
+
+同一张图的命令行入口可把结果保存下来，便于展示或复查。
+
+```powershell
+& .\results\markerless-runtime\.venv\Scripts\python.exe -m src.metrology --mode markerless `
+  --image data/raw/markerless/2026-12-02-white-board/take-02/image.jpg `
+  --reference 'right cardboard box' --target 'left cardboard box' --reference-height-m 0.2058 `
+  --detector-model .\results\markerless-runtime\models\dino `
+  --segmenter-model .\results\markerless-runtime\models\sam `
+  --output results/classroom-demo/markerless --save-debug results/classroom-demo/markerless/replay
+```
+
+## 已实现与当前成果
+
+| 能力 | 实现和可见结果 |
+| --- | --- |
+| ArUco 自动测高 | 读入照片、参考物高度和纸标角色，检测角点，恢复底板和竖直方向，计算高度。缺标、重复编号或退化几何会留下拒测原因。 |
+| 手动标注与回放 | 读取两组水平线、竖线和物体顶脚。自动流程可导出本次采用的点线，供手动模式逐项复查。 |
+| 无标记自动测高 | Grounding DINO 根据描述选物，SAM 2.1 分割。接着检查完整直棱、独立方向和两脚的共同支撑。支持用左右、颜色和外观区分物体。 |
+| 本地网页与评估 | 上传照片、填写两件物体和参考高度，显示尺寸或拒测原因。命令行导出 `overlay.png`、`heights.csv`、`run.json`；评估命令支持批量计算成功率和误差。 |
+
+### 实拍与公开图结果
+
+| 样本 | 结果 | 适用范围 |
 | --- | --- | --- |
-| 纸标自动测高 | 选照片，加载已保存的场景配置。 | 从 ArUco 角点恢复几何，证据不足时返回拒测原因。 |
-| 手动 | 标出场景里的辅助线和物体顶脚。 | 用于建立可复现的几何对照，也可以处理没有纸标的照片。 |
-| 无标记自动测高 | 提供照片、参考物和待测物的描述、参考高度。 | 从可见棱边及支撑面恢复场景方向，输出高度或拒测原因。 |
+| ArUco 同一对实拍纸箱，6 次含重拍 | 5 次自动出数，成功图绝对相对误差中位数 **0.36%**，最大绝对误差 **1.67 mm** | 参考 20.58 cm、卷尺目标 30.76 cm。有一次遗漏参考脚标 ID 4。 |
+| 同一对纸箱的三个前后位置 | 自动估计 **30.871–30.927 cm**，跨度 **0.57 mm**。同端点像素比跨度 **29.27 mm** | 用于展示前后位置改变时透视校正的作用。 |
+| 无标记纸箱的 20 张历史开发图 | 20 张通过选物阶段，13 张自动出数。3 张缺可靠参考棱，4 张卡在场景方向 | 包含白板和玻璃桌布景的开发回放。独立验收按新实物组合划分。 |
+| YCB-V 瓶类的 6 张图，2 个实物组合 | 目标瓶匹配 **6/6**，目标和参考物同时匹配 **5/6**，上一轮基线自动出数 **0/6** | 圆罐参考物与瓶顶、瓶底测量轴仍是研究范围。 |
+
+[实拍纸箱数据口径与对照](docs/report_map.md#current-captured-image-evidence) · [无标记开发证据与拒测样例](docs/markerless_observation.md) · [当前实拍选图范围](docs/markerless_acceptance.md#当前识别与测高范围)
+
+瓶类后续试验用已知相机内参及独立的支撑面方向，使圆罐参考物在 6 张图中提出 5 条候选轴。仅凭 RGB 的姿态校正在 4 个 HOPE 遮挡或横放反例中，把轴阶段的正确拒测从 3/4 提到 4/4。二维轮廓增强重训未恢复 3 张芥末瓶的测量轴，冻结候选的 46 项对照中提案和拒测决定均未改善。瓶类暂以离线实验展示，现场测高使用上面的纸箱样例。
+
+## 开发过程
+
+1. 统一场景输入、参考高度和输出格式，用合成样例验证齐次几何、无穷远消失点与尺度传递。
+2. 加入手动标注、ArUco 自动检测、调试回放及评估。采集不同前后位置的纸箱实拍，核对卷尺、像素比例和几何结果。
+3. 接入本地 Grounding DINO 和 SAM 2.1，增加相似物体的左右消歧、可见顶脚、自然线、支撑面和拒测检查。提供网页入口。
+4. 使用 HOPE、Objectron、SUN RGB-D 和 YCB-V 做公开图实验。分别检查选物、轮廓、端点、支撑面和测高，保留遮挡与横放反例。共享同一摆放的多帧按一个场景统计。
+
+## 使用范围与后续规划
+
+- **实拍演示优先用直立硬纸盒。** 两件物体放在同一块哑光硬板上，画面留有四周空隙，拍清各自的一条完整直棱和板边。正式验收按新场地和实物组合留出照片，预先确定 24 张可测图和 8 张反例，分别统计选物和测高。
+- **扩展瓶类前先验证端点和参考尺度。** 继续测试瓶底可见性、横放拒测、圆罐参考轴，以及相机几何对误差的影响。等公开图验收达标后，再用家里的瓶子做独立实拍。
+- **课程交付。** 保留可复跑命令、标注图、失败图和实测对照。报告分别呈现合成开发样例、实拍对照和独立验收。[验收流程](docs/markerless_acceptance.md) · [报告提纲](docs/report_map.md)
 
 ## 立体动态演示
 
@@ -101,21 +166,11 @@ H_t\approx20\times\frac{106.23}{71.23}
 
 同一组自动检测端点若直接比较两个箱子的像素高度，得到约 24.60 cm。合成目标的真值是 30 cm，用于核对结果。实拍采用针孔透视近似，要求两箱脚共面、顶脚标记对准同一条竖线，且画面能可靠定位所需角点。缺标、重复标记，或箱脚落在消失线上等退化情况，都会留下拒测原因。
 
-## 拍摄设备与场地
+## 实拍纸标布置
 
-| 物品 | 规格和用法 | 状态 |
-| --- | --- | --- |
-| 手机 | 小米 13，后置 **1× 主摄**，用 4:3 普通拍照模式，留存原图。 | 已有 |
-| 三脚架和补光 | AT005 桌面三脚架、万向球头、可横拍的手机夹及补光灯。房间大灯照常开，按需补亮纸标附近的阴影。 | 已采购 |
-| 底板 | **60 × 80 cm、5 mm 厚**的哑光白色硬质 PVC 发泡板。两只箱子和六张平放的纸标都放在同一块板上。 | 已采购 |
-| 参考箱和待测箱 | 硬质平底纸箱，底面均为 **20 × 20 cm**。参考箱标称高 **20 cm**，首个待测箱标称高 **30 cm**。组装后量实际高度。 | 已采购 |
-| 卷尺 | 沿箱子顶脚标记的测量线量实际高度。 | 已有 |
-| 马利弱黏美纹纸胶带 | **24 mm 宽**，用于固定纸标和临时定位。贴在纸标背面或外沿，让黑框及四周白边完整露出。顶标伸出的白边可用废卡纸托平。 | 已采购 |
-| 封箱胶带 | 强黏封箱胶，用于固定箱底和箱顶的接缝，让箱子站稳、顶面保持平整。 | 已采购 |
-| 得力剪刀 | **210 mm**，沿打印页的裁切标记剪下纸标，保留四边白边。 | 已采购 |
-| 可打印纸标 | [ArUco 纸标 PDF（编号 0–7）](docs/assets/aruco-4x4-50-80mm.pdf)。按 **A4 黑白单面、100% 实际大小**打印 3 套，共 12 张。每个剪下的纸标为 **10 × 10 cm**，黑框边长 8 cm，四边各留 1 cm 白边。 | 计划 11 月 30 日在学校打印 |
+实拍使用手机后置 1× 主摄、三脚架、两只硬质平底纸箱和 **60 × 80 cm、5 mm 厚**的哑光白色 PVC 发泡板。四张平面标的中心可摆成约 **44 × 35 cm** 的矩形。两箱直接落在板上，顶脚对应同一条竖线。用卷尺量参考箱和待测箱，测量程序只接收参考箱的实测高度。
 
-优先在 **70 × 130 cm** 的室内平地拍摄，也可临时用宽敞的走廊。底板的 80 cm 边沿场地的 130 cm 方向摆，约留 50 cm 给手机和三脚架。先把两箱并排放在底板后部，四张平面码的中心可摆成约 **44 × 35 cm** 的矩形。调整手机位置和俯拍角度，确保八张纸标都完整、清晰，避免反光或遮挡。测试透视影响时，再把两个箱子摆到距手机不同的前后位置。拍完收走器材。
+纸标使用 `DICT_4X4_50`，按 A4 黑白单面、100% 实际大小打印。剪下时保留白边，拍摄时检查八张纸标的四角、对焦和遮挡。比较透视影响时，保留一张前脸对齐，再拍目标较近和较远各一张。[可打印纸标 0–7](docs/assets/aruco-4x4-50-80mm.pdf)
 
 ### 纸标怎么摆
 
@@ -143,51 +198,34 @@ H_t\approx20\times\frac{106.23}{71.23}
 
 两人一起检查自动测高演示、复现实验，并参与展示和报告。
 
-**12 月 10 日的 Pre 是项目介绍。** 用一个例子讲清楚要解决什么问题、照片怎么输入、预期输出长什么样、怎么测高、怎么验证，以及两人的分工。[Pre 提纲](docs/oral_presentation.md)
+课堂上先展示一张已验证的自动实拍和标注图，再说明同端点的像素比为何随前后位置变化。之后可用无标记网页演示选物、测高和拒测信息。[展示提纲](docs/oral_presentation.md)
 
 ## 软件要求
 
-计划使用 Python 3.10 或以上版本，以及 NumPy、OpenCV-Python 和 Matplotlib。依赖版本见 [requirements.txt](requirements.txt)。几何计算可在 CPU 上运行。
-
-用 `python -m venv .venv` 创建虚拟环境。PowerShell 用 `.venv\Scripts\Activate.ps1` 激活，macOS 或 Linux 用 `source .venv/bin/activate`。然后运行 `python -m pip install -r requirements.txt`。
-
-## 预训练模型
-
-ArUco 测高使用传统计算机视觉和几何计算。无标记定位使用已发布的 Grounding DINO 和 SAM 2.1 权重，运行说明记录了来源、版本及本地加载方式。[无标记模型说明](docs/markerless_observation.md#local-runtime)
+几何及纸标模式使用 Python 3.10+、NumPy、OpenCV 和 Matplotlib，支持 CPU。无标记开发环境使用 Python 3.12、PyTorch、TorchVision 和 Transformers。源码和合成器随仓库分发，原始实拍、评估输出和模型权重在本地保存。[几何依赖](requirements.txt) · [无标记运行环境](docs/markerless_observation.md#local-runtime)
 
 ## 测试准备
 
-无标记测高提供本地页面和批量评估命令。原图归档、实拍覆盖、人工复核以及像素比例基线的复跑步骤见 [独立验收与本地演示](docs/markerless_acceptance.md)。
-
-在仓库根目录安装依赖后，运行以下命令生成水平同深度、俯拍且前后错开、缺少目标箱顶标三种合成样例。已知参考物高 20 cm，目标物高 30 cm。
+在仓库根目录用已安装依赖的 Python 运行。合成数据包含水平同深度、俯拍且前后错开、缺少目标箱顶标三种场景。目标实测值单独放在 `truth.txt`，由评估命令读取。[场景文件协议](data/README.md)
 
 ```bash
 python -m tools.generate_synthetic --output results/synthetic
+python -m src.metrology --mode manual --input results/synthetic/level_equal_depth --output results/manual
+python -m src.evaluate --scene results/synthetic/level_equal_depth --scene results/synthetic/pitched_staggered --scene results/synthetic/missing_marker --output results/comparison
 python -m unittest discover -s tests -v
 ```
 
-测量前先准备参考物实测高度。自动模式从 `image.jpg`、`reference.txt` 和 `rig.json` 得到测量输入。手动模式使用已标注的辅助线和顶脚点。目标物的实测值单独放进 `truth.txt`，由评估命令读取。[场景文件格式](data/README.md)
-
-```bash
-python -m src.metrology --mode manual --input results/synthetic/level_equal_depth --output results/manual
-python -m src.metrology --mode auto --input results/synthetic/pitched_staggered --output results/auto --save-debug results/auto/replay
-python -m src.evaluate --scene results/synthetic/level_equal_depth --scene results/synthetic/pitched_staggered --scene results/synthetic/missing_marker --output results/comparison
-```
-
-测量输出 `overlay.png`（标注图）、`heights.csv`（高度表）和 `run.json`（运行记录）。记录包含配置、点线标注、消失点和测量状态。`--save-debug` 可把当前使用的标注保存成手动模式能重放的场景。有拒测结果时测量命令返回退出码 1，结果文件仍保留原因。对比命令生成 `comparison.csv` 和 `summary.json`，按方法统计成功率和误差。合成样例中的缺标场景专门用于检查拒测，三张测试图的汇总用于开发验证。
-
-在俯拍且两箱前后错开的合成例中，目标真值为 30 cm。用合成器提供的几何标注，像素比例得到约 24.84 cm，手动模式得到 30.00 cm。全自动模式改用 ArUco 检测角点，得到约 29.74 cm。标注图中的长线是底板的消失线，另一条辅助线把参考高度换算到目标所在位置。实物精度需要用独立留出的真机照片验收。
+拒测时命令返回退出码 1，结果文件保留原因和空高度。批量对比输出 `comparison.csv` 与 `summary.json`。由自动模式保存的调试场景可直接作为 `--mode manual --input` 的输入。
 
 ## 验收标准
 
 - 布置好场景并保存配置后，自动模式对有效照片零点击测高，给出高度和三份结果文件。
 - 遇到缺少必需纸标、编号重复或无法明确识别标记时，给出原因。被拒测的目标在结果中留空高度。
 - 自动和手动模式共用几何算法，并保留复跑结果所需的信息。验收统计包括高度误差、零点击成功率和失败案例。
-- 组内暂定目标为有效验收照片的**零点击成功率至少 90%**，成功案例的**绝对相对误差中位数不超过 5%**。先用开发照片确认并固定验收条件和目标，再跑保留的验收集。
+- 纸标实拍的组内目标是零点击成功率至少 90%，成功图的绝对相对误差中位数不超过 5%。
+- 无标记首轮独立验收要求 24 张可测图里至少 20 张选对物体并正确出数，成功图的绝对相对误差中位数不超过 10%，8 张反例中最多 1 张误出数。[验收细则](docs/markerless_acceptance.md#运行与判定)
 
 ## 开发计划与报告
-
-开发以测量目标、数据协议和验收标准为准。现有 Python 骨架是起点，后续可以替换模块或重写流程。接口改动同步更新到 README，并用对应的样例验收。
 
 - [开发顺序和验收要求](docs/development_plan.md)
 - [数据和标注格式](data/README.md)
