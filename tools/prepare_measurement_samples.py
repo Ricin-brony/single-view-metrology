@@ -10,7 +10,7 @@ from tempfile import TemporaryDirectory
 import cv2
 import numpy as np
 
-from tools.generate_synthetic import generate_manual_scene, generate_scenes
+from tools.generate_synthetic import generate_manual_scene, generate_mixed_object_scene, generate_scenes
 
 
 DEFAULT_OUTPUT = Path("results/classroom-demo/app-samples")
@@ -96,6 +96,12 @@ def prepare_samples(output, captured_root=None, markerless_root=None):
         manual = generate_manual_scene(directory)
         entries.append(sample(output, manual, "synthetic-manual", "合成 · 无纸标两箱", "manual",
                               "顺时针点底板的四个角。左箱为参考，右箱为目标，各点一条竖棱的脚和顶。"))
+        tagged_objects = generate_mixed_object_scene(directory, tagged=True)
+        entries.append(sample(output, tagged_objects, "synthetic-aruco-book-bottle", "合成 · 立放书本与瓶子", "aruco",
+                              "用 20 cm 的书作参考。瓶旁的竖直标架与瓶盖顶等高，脚标和顶标的取点竖直对齐。"))
+        manual_objects = generate_mixed_object_scene(directory, tagged=False)
+        entries.append(sample(output, manual_objects, "synthetic-manual-book-can", "合成 · 立放书本与直壁圆罐", "manual",
+                              "顺时针点底板四角。参考书取同一条外棱的底和顶，目标圆罐取同一侧直线轮廓的底和顶。"))
 
     manifest = output / "manifest.json"
     manifest.write_bytes((json.dumps({"samples": entries}, ensure_ascii=False, indent=2) + "\n").encode("utf-8"))

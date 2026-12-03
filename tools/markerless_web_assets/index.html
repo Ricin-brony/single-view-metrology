@@ -80,7 +80,7 @@
       <section class="panel controls" aria-labelledby="form-title">
         <div class="section-heading">
           <h2 id="form-title">测量设置</h2>
-          <p id="mode-description">上传两盒与全部纸标都清晰可见的照片。</p>
+          <p id="mode-description">拍清同一支撑面上的两件直立物体和全部 8 张纸标。</p>
         </div>
         <form id="measurement-form">
           <fieldset id="measurement-fields">
@@ -102,11 +102,13 @@
             </div>
           </fieldset>
           <details class="mode-help" id="aruco-guide">
-            <summary>查看纸标编号</summary>
-            <p>0–3 按顺序放在支撑板的四角。4、5 对应参考物的底和顶，6、7 对应目标物的底和顶。使用 DICT_4X4_50。</p>
+            <summary>查看纸标摆放方法</summary>
+            <p>使用 DICT_4X4_50。0–3 顺时针摆在支撑板四角。4、5 是参考物底标、顶标，6、7 是待测物底标、顶标。每一对纸标按印刷方向的左上黑框角对齐，两个角须在同一条实际竖直线上。</p>
+            <p>曲面物品的顶标固定在平托片上。用水平触杆让测量角与实物顶部等高。</p>
           </details>
           <section class="annotation-controls" id="annotation-controls" aria-label="标注步骤" hidden>
-            <p id="annotation-help">顺时针点一个水平矩形的四角，可用底板或与底板平行的箱顶。再沿同一条竖直边标出每件物体的底和顶。两件物体要站在同一平面上。</p>
+            <p id="annotation-help">顺时针点一个水平矩形的四角。瓶罐可借用旁边的矩形底板或盒顶。两件物体的底点都在同一支撑面上，各自的底和顶沿同一条实际竖直线。</p>
+            <p>立放书本可沿竖棱取点，直壁圆罐可沿同一侧的直线轮廓取点。收口瓶或异形物可用水平触杆把顶部高度传到立在支撑面上的竖直标杆。</p>
             <p id="annotation-keys" class="annotation-keys">方向键移动，Enter 放点，Backspace 撤销。按住 Ctrl 加方向键可微调最后一点。</p>
             <div class="form-actions annotation-actions">
               <button type="button" class="button button-quiet" id="undo-point">撤销一点</button>

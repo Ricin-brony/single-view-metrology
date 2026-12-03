@@ -137,16 +137,25 @@ class SyntheticSceneTests(unittest.TestCase):
                                    for p in root.rglob("*") if p.is_file()}
             self.assertEqual(digest(first), digest(second))
 
-    def test_portable_gallery_separates_the_unmarked_manual_photo(self):
+    def test_portable_gallery_has_separate_marked_and_unmarked_object_examples(self):
         with tempfile.TemporaryDirectory() as temporary:
             gallery = Path(temporary)
             samples = json.loads(prepare_samples(gallery).read_text(encoding="utf-8"))["samples"]
-            self.assertEqual([sample["mode"] for sample in samples], ["aruco", "aruco", "aruco", "manual"])
+            by_id = {sample["id"]: sample for sample in samples}
+            self.assertEqual(by_id["synthetic-aruco-book-bottle"]["mode"], "aruco")
+            self.assertEqual(by_id["synthetic-manual-book-can"]["mode"], "manual")
+            self.assertEqual(by_id["synthetic-manual"]["mode"], "manual")
             images = [gallery / sample["filename"] for sample in samples]
             self.assertEqual(len({hashlib.sha256(path.read_bytes()).digest() for path in images}), len(images))
-            for path in images[:-1]:
-                self.assertTrue(self.detect(path))
-            self.assertFalse(self.detect(images[-1]))
+            for sample, path in zip(samples, images, strict=True):
+                with self.subTest(sample=sample["id"]):
+                    markers = set(self.detect(path))
+                    if sample["mode"] == "manual":
+                        self.assertEqual(markers, set())
+                    elif sample["id"] == "synthetic-aruco-book-bottle":
+                        self.assertEqual(markers, set(range(8)))
+                    else:
+                        self.assertTrue(markers)
 
 
 if __name__ == "__main__":

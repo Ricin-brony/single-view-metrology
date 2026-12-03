@@ -27,10 +27,10 @@ const loupe = get("annotation-loupe");
 const loupeImage = get("loupe-image");
 const pointNames = [
   "水平矩形第一个角（建议从左上开始）", "顺时针第二个角", "顺时针第三个角", "顺时针第四个角",
-  "参考物落脚点", "参考物顶点", "待测物落脚点", "待测物顶点",
+  "参考物底点（支撑面）", "参考物顶点", "待测物底点（同一支撑面）", "待测物顶点",
 ];
 const modes = {
-  aruco: { endpoint: "/api/measure/aruco", description: "上传两盒与全部纸标都清晰可见的照片。", gallery: "ArUco 演示照片" },
+  aruco: { endpoint: "/api/measure/aruco", description: "拍清同一支撑面上的两件直立物体和全部 8 张纸标。", gallery: "ArUco 演示照片" },
   manual: { endpoint: "/api/measure/manual", description: "在照片上标出水平矩形和两件物体的顶脚。", gallery: "人工标注演示照片" },
   markerless: { endpoint: "/api/measure", description: "用位置和外观描述区分同一支撑面上的两个物体。", gallery: "无标记演示照片" },
 };

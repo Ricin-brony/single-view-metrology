@@ -85,6 +85,19 @@ def _write_json(path, content):
     path.write_text(json.dumps(content, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
 
+def _write_rig(scene_dir):
+    _write_json(scene_dir / "rig.json", {
+        "dictionary": DICTIONARY_NAME,
+        "plane_tag_ids": [0, 1, 2, 3],
+        "objects": [
+            {"object_id": "reference", "base": {"id": 4, "corner": 0},
+             "top": {"id": 5, "corner": 0}},
+            {"object_id": "target", "base": {"id": 6, "corner": 0},
+             "top": {"id": 7, "corner": 0}},
+        ],
+    })
+
+
 def _write_measurement_files(scene_dir, image, image_objects, board_corners):
     encoded, buffer = cv2.imencode(".jpg", image, [cv2.IMWRITE_JPEG_QUALITY, 98])
     if not encoded:
@@ -142,16 +155,7 @@ def _write_scene(scene_dir, name, camera, target_depth, missing_ids=()):
             _paint_marker(image, marker_id, markers[marker_id], camera, dictionary)
 
     _write_measurement_files(scene_dir, image, image_objects, board_corners)
-    _write_json(scene_dir / "rig.json", {
-        "dictionary": DICTIONARY_NAME,
-        "plane_tag_ids": [0, 1, 2, 3],
-        "objects": [
-            {"object_id": "reference", "base": {"id": 4, "corner": 0},
-             "top": {"id": 5, "corner": 0}},
-            {"object_id": "target", "base": {"id": 6, "corner": 0},
-             "top": {"id": 7, "corner": 0}},
-        ],
-    })
+    _write_rig(scene_dir)
     _write_json(scene_dir / "scene.json", {
         "scene_id": name,
         "split": "synthetic",
@@ -217,6 +221,155 @@ def generate_manual_scene(output_dir):
         "camera": camera,
         "world": {"ground_rectangle_m": board, "objects": world_objects},
         "rendered_marker_ids": [],
+        "reference_origin": "Known 0.20 m world-space vertical segment",
+        "truth_origin": "Known 0.30 m world-space vertical segment; held out from measurement",
+    })
+    return scene_dir
+
+
+def _fill_world_polygon(image, camera, points, color):
+    pixels = np.rint(_project(points, camera)).astype(np.int32)
+    cv2.fillConvexPoly(image, pixels, color, cv2.LINE_AA)
+
+
+def _paint_book(image, camera, base, height):
+    left, front, bottom = base
+    right, back, top = left + 0.22, front + 0.064, bottom + height
+    vertices = [(x, y, z) for z in (bottom, top) for x in (left, right) for y in (front, back)]
+    for face, color in (([1, 0, 4, 5], (126, 102, 67)),
+                        ([0, 2, 6, 4], (143, 104, 54)),
+                        ([4, 6, 7, 5], (124, 97, 55))):
+        _fill_world_polygon(image, camera, [vertices[index] for index in face], color)
+    _fill_world_polygon(image, camera, [(left + 0.007, y, top) for y in (front + 0.005, back - 0.005)]
+                        + [(right - 0.005, y, top) for y in (back - 0.005, front + 0.005)], (220, 231, 238))
+    _fill_world_polygon(image, camera, [(left, y, z) for y, z in (
+        (front + 0.005, bottom + 0.005), (back - 0.005, bottom + 0.005),
+        (back - 0.005, top), (front + 0.005, top),
+    )], (182, 201, 215))
+    _fill_world_polygon(image, camera, [(x, front, z) for x, z in (
+        (left + 0.15, bottom + 0.026), (right - 0.018, bottom + 0.026),
+        (right - 0.018, bottom + 0.044), (left + 0.15, bottom + 0.044),
+    )], (170, 187, 170))
+
+
+def _cylinder_tangencies(center, radius, camera):
+    offset = np.asarray(camera["position_world_m"][:2]) - center
+    distance = np.linalg.norm(offset)
+    toward_camera = offset / distance
+    across = np.array((-toward_camera[1], toward_camera[0]))
+    fraction = radius / distance
+    return center + radius * (fraction * toward_camera
+                              + np.array([[-1.0], [1.0]]) * np.sqrt(1 - fraction**2) * across)
+
+
+def _paint_round_object(image, camera, center, rings, side_colors, cap_color):
+    # Add the actual perspective tangency angles to each polygonal ring.
+    # This puts the visible straight can edge on its annotated generator.
+    direction = _cylinder_tangencies(center, rings[0][1], camera) - center
+    tangent_angles = np.mod(np.arctan2(direction[:, 1], direction[:, 0]), 2 * np.pi)
+    angles = np.sort(np.concatenate((np.linspace(0, 2 * np.pi, 72, endpoint=False), tangent_angles)))
+    radial = np.column_stack((np.cos(angles), np.sin(angles)))
+    world_rings = [np.column_stack((center + radius * radial, np.full(len(angles), height)))
+                   for height, radius in rings]
+    ring_pixels = np.rint(_project(np.concatenate(world_rings), camera)).astype(np.int32).reshape(len(rings), -1, 2)
+    position = np.asarray(camera["position_world_m"])
+    forward = np.asarray(camera["world_to_camera_rotation"][2])
+    light = np.array((-0.6, -0.65, 0.47))
+    faces = []
+    for index, color in enumerate(side_colors):
+        lower, upper = world_rings[index:index + 2]
+        for first in range(len(angles)):
+            second = (first + 1) % len(angles)
+            points = np.array((lower[first], lower[second], upper[second], upper[first]))
+            midpoint = points.mean(axis=0)
+            normal = np.cross(points[1] - points[0], points[3] - points[0])
+            if normal @ (position - midpoint) <= 0:
+                continue
+            brightness = 0.68 + 0.32 * max(0, normal @ light / np.linalg.norm(normal))
+            pixels = np.array((ring_pixels[index, first], ring_pixels[index, second],
+                               ring_pixels[index + 1, second], ring_pixels[index + 1, first]))
+            faces.append((midpoint @ forward, pixels, tuple(round(value * brightness) for value in color)))
+    for _, pixels, color in sorted(faces, key=lambda face: -face[0]):
+        cv2.fillConvexPoly(image, pixels, color, cv2.LINE_AA)
+    cv2.fillConvexPoly(image, ring_pixels[-1], cap_color, cv2.LINE_AA)
+
+
+def _paint_plumb_stand(image, camera, axis, cap_contact):
+    base, top = axis
+    stem = [base + [-0.007, 0, 0], base + [0.007, 0, 0],
+            top + [0.007, 0, 0], top + [-0.007, 0, 0]]
+    _fill_world_polygon(image, camera, stem, (103, 111, 101))
+    # The contact arm is horizontal, so tag corner 0 has the bottle cap's
+    # height even though it sits on a separate plumb measurement axis.
+    arm = [cap_contact, top, top - [0, 0, 0.008], cap_contact - [0, 0, 0.008]]
+    _fill_world_polygon(image, camera, arm, (118, 134, 121))
+
+
+def generate_mixed_object_scene(output_dir, *, tagged: bool) -> Path:
+    """Render a measured book and either a tagged bottle or an unmarked can."""
+    scene_dir = Path(output_dir) / ("aruco_book_bottle" if tagged else "manual_book_can")
+    scene_dir.mkdir(parents=True, exist_ok=True)
+    width, height = 1600, 1040
+    camera = _camera(21.0, 18.0)
+    camera["position_world_m"] = [-0.67, -1.47, 0.90]
+    camera["intrinsic_matrix"] = [[1620.0, 0.0, width / 2],
+                                  [0.0, 1620.0, 490.0], [0.0, 0.0, 1.0]]
+    board = np.array([[-0.88, 1.14, 0], [0.90, 1.14, 0], [0.90, 0.12, 0], [-0.88, 0.12, 0]])
+    image = np.full((height, width, 3), (242, 240, 235), dtype=np.uint8)
+    _fill_world_polygon(image, camera, board, (198, 208, 197))
+    board_pixels = np.rint(_project(board, camera)).astype(np.int32)
+    cv2.polylines(image, [board_pixels], True, (129, 149, 137), 3, cv2.LINE_AA)
+
+    reference = np.array([[-0.57, 0.51, 0.0], [-0.57, 0.51, 0.20]])
+    _paint_book(image, camera, reference[0], reference[1, 2])
+    center = np.array([0.16, 0.67])
+    measurement_rectangle = board
+    target_class, endpoint_kind = "can", "visible cylinder generator"
+    if tagged:
+        target_class, endpoint_kind = "bottle", "plumb stand and horizontal transfer arm"
+        body, label, lid = (109, 172, 68), (195, 218, 205), (72, 110, 38)
+        rings = [(0, 0.096), (0.066, 0.096), (0.156, 0.096), (0.212, 0.096),
+                 (0.253, 0.038), (0.270, 0.038), (0.270, 0.047), (0.30, 0.047)]
+        _paint_round_object(image, camera, center, rings, [body, label, body, body, body, lid, lid], (106, 149, 68))
+        target = np.array([[0.46, center[1], 0], [0.46, center[1], 0.30]])
+        cap_contact = np.array([center[0] + rings[-1][1], center[1], 0.30])
+        _paint_plumb_stand(image, camera, target, cap_contact)
+        measurement_rectangle = np.array([[-0.74, 1.00, 0], [0.76, 1.00, 0],
+                                          [0.76, 0.24, 0], [-0.74, 0.24, 0]])
+        markers = {marker_id: _marker_corners(point - [0.055, -0.055, 0], [0.11, 0, 0], [0, -0.11, 0])
+                   for marker_id, point in enumerate(measurement_rectangle)}
+        for base_id, axis in ((4, reference), (6, target)):
+            markers[base_id] = _marker_corners(axis[0], [0.104, 0, 0], [0, -0.104, 0])
+            markers[base_id + 1] = _marker_corners(axis[1], [0.104, 0, 0], [0, 0, -0.104])
+        dictionary = cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_4X4_50)
+        for marker_id, corners in markers.items():
+            _paint_marker(image, marker_id, corners, camera, dictionary)
+        _write_rig(scene_dir)
+    else:
+        radius = 0.105
+        rings = [(z, radius) for z in (0, 0.012, 0.080, 0.19, 0.287, 0.30)]
+        _paint_round_object(image, camera, center, rings,
+                            [(183, 187, 186), (71, 99, 188), (151, 201, 234), (71, 99, 188), (183, 187, 186)],
+                            (214, 219, 219))
+        right_tangent = _cylinder_tangencies(center, radius, camera)[1]
+        target = np.array([(*right_tangent, 0), (*right_tangent, 0.30)])
+
+    world_objects = {"reference": reference.tolist(), "target": target.tolist()}
+    image_objects = {object_id: _project(points, camera) for object_id, points in world_objects.items()}
+    _write_measurement_files(scene_dir, image, image_objects, _project(measurement_rectangle, camera))
+    _write_json(scene_dir / "scene.json", {
+        "scene_id": scene_dir.name,
+        "split": "synthetic",
+        "source": "Deterministic pinhole-camera rendering of an upright book and a round object",
+        "attribution": "Generated by tools.generate_synthetic; no external photographs",
+        "image_dimensions": {"width": width, "height": height},
+        "orientation_history": [],
+        "resize_history": [],
+        "camera": camera,
+        "world": {"ground_rectangle_m": measurement_rectangle.tolist(), "objects": world_objects},
+        "object_categories": {"reference": "book", "target": target_class},
+        "target_endpoint_kind": endpoint_kind,
+        "rendered_marker_ids": list(range(8)) if tagged else [],
         "reference_origin": "Known 0.20 m world-space vertical segment",
         "truth_origin": "Known 0.30 m world-space vertical segment; held out from measurement",
     })

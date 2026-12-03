@@ -23,6 +23,23 @@ def oriented_photo():
     return stream.getvalue()
 
 
+def manual_scene_points(scene, size):
+    width, height = size
+
+    def normalized(x, y):
+        return [float(x) / (width - 1), float(y) / (height - 1)]
+
+    points = {}
+    for row in (scene / "objects.txt").read_text(encoding="utf-8").splitlines():
+        role, bx, by, tx, ty = row.split()
+        points.update({f"{role}_base": normalized(bx, by), f"{role}_top": normalized(tx, ty)})
+    opposite_sides = (scene / "lines.txt").read_text(encoding="utf-8").splitlines()[:2]
+    a, b, c, d, _ = opposite_sides[0].split()
+    e, f, g, h, _ = opposite_sides[1].split()
+    points["board_corners"] = [normalized(a, b), normalized(c, d), normalized(g, h), normalized(e, f)]
+    return points
+
+
 class MemorySocket:
     """Run the stdlib HTTP parser and handler without OS network permission."""
 
@@ -215,21 +232,10 @@ class MarkerlessWebTests(unittest.TestCase):
             exif[274] = 6  # The displayed photo rotates this stored image clockwise.
             raw.save(stream, format="JPEG", exif=exif)
 
-        def normalized(x, y):
-            return [float(x) / (width - 1), float(y) / (height - 1)]
-
-        points = {}
-        for row in (scene / "objects.txt").read_text(encoding="utf-8").splitlines():
-            role, bx, by, tx, ty = row.split()
-            points.update({f"{role}_base": normalized(bx, by), f"{role}_top": normalized(tx, ty)})
-        opposite_sides = (scene / "lines.txt").read_text(encoding="utf-8").splitlines()[:2]
-        a, b, c, d, _ = opposite_sides[0].split()
-        e, f, g, h, _ = opposite_sides[1].split()
-        points["board_corners"] = [normalized(a, b), normalized(c, d), normalized(g, h), normalized(e, f)]
         status, result = self.measure_request({
             "image_base64": base64.b64encode(stream.getvalue()).decode("ascii"),
             "reference_height_cm": 20,
-            "points": points,
+            "points": manual_scene_points(scene, (width, height)),
         }, endpoint="/api/measure/manual")
         self.assertEqual(status, 200)
         self.assertEqual(result["status"], "ok")
@@ -238,6 +244,29 @@ class MarkerlessWebTests(unittest.TestCase):
         image = base64.b64decode(result["overlay_data_url"].partition(",")[2])
         with Image.open(BytesIO(image)) as overlay:
             self.assertEqual(overlay.size, (width, height))
+        self.assertEqual(self.calls, [])
+
+    def test_geometric_modes_measure_book_and_round_objects(self):
+        from tools.generate_synthetic import generate_mixed_object_scene
+
+        with tempfile.TemporaryDirectory() as temporary:
+            for mode, tolerance_cm in (("aruco", 0.4), ("manual", 0.0001)):
+                with self.subTest(mode=mode):
+                    scene = generate_mixed_object_scene(Path(temporary), tagged=mode == "aruco")
+                    image_path = scene / "image.jpg"
+                    payload = {
+                        "image_base64": base64.b64encode(image_path.read_bytes()).decode("ascii"),
+                        "reference_height_cm": 20,
+                    }
+                    if mode == "manual":
+                        with Image.open(image_path) as picture:
+                            payload["points"] = manual_scene_points(scene, picture.size)
+                    status, result = self.measure_request(payload, endpoint=f"/api/measure/{mode}")
+                    self.assertEqual(status, 200)
+                    self.assertEqual(result["status"], "ok", result["reason"])
+                    self.assertAlmostEqual(result["height_cm"], 30, delta=tolerance_cm)
+                    self.assertTrue(result["overlay_data_url"].startswith("data:image/png;base64,"))
+                    self.assertIn("target,", result["heights_csv"])
         self.assertEqual(self.calls, [])
 
     def test_manual_rejects_invalid_points_before_measurement(self):

@@ -2,7 +2,7 @@
 
 This is the contract for the measurement and replay commands. Generate publishable synthetic examples for development and debugging, and reserve independently captured marker scenes for acceptance.
 
-For unmarked holdout photos, use the [markerless capture and evaluation protocol](../docs/markerless_acceptance.md).
+For ArUco and manual holdout photos, use the [object-category acceptance protocol](../docs/object-category-acceptance/README.md). The separate [markerless capture and evaluation protocol](../docs/markerless_acceptance.md) covers the experimental automatic workflow.
 
 ## Manual and assisted scene files
 
