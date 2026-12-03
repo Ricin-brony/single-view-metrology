@@ -47,10 +47,11 @@
         </div>
       </div>
       <div class="sample-picker" id="sample-picker" hidden>
-        <label for="sample-select">演示照片</label>
+        <label id="sample-label" for="sample-select">ArUco 演示照片</label>
         <select id="sample-select">
           <option value="">选择一个样例</option>
         </select>
+        <p id="sample-empty" hidden>此模式暂无演示照片，可以直接上传照片。</p>
         <p id="sample-description" hidden></p>
       </div>
       <p class="annotation-prompt" id="annotation-step" aria-live="polite" hidden></p>
@@ -105,7 +106,7 @@
             <p>0–3 按顺序放在支撑板的四角。4、5 对应参考物的底和顶，6、7 对应目标物的底和顶。使用 DICT_4X4_50。</p>
           </details>
           <section class="annotation-controls" id="annotation-controls" aria-label="标注步骤" hidden>
-            <p id="annotation-help">顺时针点出同一平面的矩形四角，可用板角或组成矩形的四个平面纸标中心。再沿同一条竖直边标出每件物体的底和顶。</p>
+            <p id="annotation-help">顺时针点一个水平矩形的四角，可用底板或与底板平行的箱顶。再沿同一条竖直边标出每件物体的底和顶。两件物体要站在同一平面上。</p>
             <p id="annotation-keys" class="annotation-keys">方向键移动，Enter 放点，Backspace 撤销。按住 Ctrl 加方向键可微调最后一点。</p>
             <div class="form-actions annotation-actions">
               <button type="button" class="button button-quiet" id="undo-point">撤销一点</button>

@@ -11,6 +11,8 @@ import unittest
 import cv2
 import numpy as np
 
+from tools.prepare_measurement_samples import prepare_samples
+
 
 SCENES = ("level_equal_depth", "pitched_staggered", "missing_marker")
 REPOSITORY = Path(__file__).resolve().parents[1]
@@ -134,6 +136,17 @@ class SyntheticSceneTests(unittest.TestCase):
             digest = lambda root: {str(p.relative_to(root)): hashlib.sha256(p.read_bytes()).hexdigest()
                                    for p in root.rglob("*") if p.is_file()}
             self.assertEqual(digest(first), digest(second))
+
+    def test_portable_gallery_separates_the_unmarked_manual_photo(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            gallery = Path(temporary)
+            samples = json.loads(prepare_samples(gallery).read_text(encoding="utf-8"))["samples"]
+            self.assertEqual([sample["mode"] for sample in samples], ["aruco", "aruco", "aruco", "manual"])
+            images = [gallery / sample["filename"] for sample in samples]
+            self.assertEqual(len({hashlib.sha256(path.read_bytes()).digest() for path in images}), len(images))
+            for path in images[:-1]:
+                self.assertTrue(self.detect(path))
+            self.assertFalse(self.detect(images[-1]))
 
 
 if __name__ == "__main__":

@@ -26,6 +26,7 @@ MAX_IMAGE_PIXELS = 20_000_000
 MAX_DESCRIPTION_CHARS = 200
 ASSET_DIR = Path(__file__).resolve().with_name("markerless_web_assets")
 SAMPLES_DIR = Path("results/classroom-demo/app-samples")
+LOCAL_MODELS_DIR = Path("results/markerless-runtime/models")
 _ASSETS = {
     "/": ("index.html", "text/html; charset=utf-8"),
     "/styles.css": ("styles.css", "text/css; charset=utf-8"),
@@ -240,12 +241,16 @@ def _gallery(directory):
             _reference_meters(row.get("reference_height_cm"))
             if "truth_height_cm" in row:
                 _reference_meters(row["truth_height_cm"])
+            descriptions = {}
+            if row["mode"] == "markerless":
+                descriptions = {role: _description(row.get(role), role) for role in ("reference", "target")}
             file = (directory / filename).resolve()
             if file.parent != directory or file.suffix.lower() not in {".jpg", ".jpeg", ".png", ".webp"} or not file.is_file():
                 continue
         except (OSError, RuntimeError, ValueError, _RequestError):
             continue
         metadata = {key: row[key] for key in ("id", "title", "mode", "reference_height_cm", "truth_height_cm") if key in row}
+        metadata.update(descriptions)
         if isinstance(row.get("description"), str):
             metadata["description"] = row["description"]
         samples[identifier] = (metadata, file)
@@ -395,6 +400,12 @@ def main(argv=None):
     options = {name: getattr(args, name) for name in (
         "device", "detector_model", "detector_revision", "segmenter_model", "segmenter_revision",
     ) if getattr(args, name) is not None}
+    for role, folder in (("detector", "dino"), ("segmenter", "sam")):
+        checkpoint = LOCAL_MODELS_DIR / folder
+        if f"{role}_model" not in options and f"{role}_revision" not in options and all(
+            (checkpoint / name).is_file() for name in ("config.json", "preprocessor_config.json", "model.safetensors")
+        ):
+            options[f"{role}_model"] = checkpoint
     try:
         with create_server(HuggingFaceBackend(**options), port=args.port, samples_dir=args.samples_dir) as server:
             print(f"Photo measurement is available at http://{HOST}:{server.server_address[1]}/", flush=True)

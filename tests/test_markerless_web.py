@@ -279,6 +279,21 @@ class MarkerlessWebTests(unittest.TestCase):
         manifest.write_text(json.dumps({"samples": [{**sample, "filename": "../figure.png"}]}), encoding="utf-8")
         self.assertEqual(self.request("GET", "/samples/example-aruco")[0], 404)
 
+    def test_markerless_sample_exposes_the_two_verified_descriptions(self):
+        with tempfile.TemporaryDirectory() as directory:
+            gallery = Path(directory)
+            (gallery / "boxes.png").write_bytes(self.overlay)
+            sample = {"id": "plain-boxes", "filename": "boxes.png", "title": "Plain boxes", "mode": "markerless",
+                      "reference_height_cm": 20.58, "reference": "right cardboard box", "target": "left cardboard box"}
+            (gallery / "manifest.json").write_text(json.dumps({"samples": [sample]}), encoding="utf-8")
+            self.server = create_server(self.backend, port=0, samples_dir=gallery)
+            self.addCleanup(self.server.server_close)
+            self.host = f"127.0.0.1:{self.server.server_address[1]}"
+
+            status, _, body = self.request("GET", "/api/samples")
+            self.assertEqual(status, 200)
+            self.assertEqual(json.loads(body), {"samples": [{k: v for k, v in sample.items() if k != "filename"}]})
+
 
 if __name__ == "__main__":
     unittest.main()

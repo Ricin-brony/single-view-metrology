@@ -1,4 +1,4 @@
-"""Render reproducible ArUco scenes with an independent pinhole camera.
+"""Render reproducible measurement scenes with an independent pinhole camera.
 
 Run from the repository root with ``python -m tools.generate_synthetic --output
 <directory>``. No measurement code or estimated height is used by this renderer.
@@ -85,11 +85,32 @@ def _write_json(path, content):
     path.write_text(json.dumps(content, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
 
+def _write_measurement_files(scene_dir, image, image_objects, board_corners):
+    encoded, buffer = cv2.imencode(".jpg", image, [cv2.IMWRITE_JPEG_QUALITY, 98])
+    if not encoded:
+        raise RuntimeError("OpenCV could not encode the synthetic JPG")
+    # Path.write_bytes also works with Chinese Windows output directory names.
+    (scene_dir / "image.jpg").write_bytes(buffer.tobytes())
+    (scene_dir / "reference.txt").write_text("reference 0.20\n", encoding="utf-8")
+    (scene_dir / "truth.txt").write_text("target 0.30\n", encoding="utf-8")
+    object_rows = [object_id + " " + " ".join(f"{value:.9f}" for value in points.ravel())
+                   for object_id, points in image_objects.items()]
+    (scene_dir / "objects.txt").write_text("\n".join(object_rows) + "\n", encoding="utf-8")
+
+    lines = [(board_corners[[first, second]], label)
+             for first, second, label in ((0, 1, "h1"), (3, 2, "h1"), (0, 3, "h2"), (1, 2, "h2"))]
+    lines.extend((points, "v") for points in image_objects.values())
+    line_rows = [" ".join(f"{value:.9f}" for value in points.ravel()) + " " + label
+                 for points, label in lines]
+    (scene_dir / "lines.txt").write_text("\n".join(line_rows) + "\n", encoding="utf-8")
+
+
 def _write_scene(scene_dir, name, camera, target_depth, missing_ids=()):
     scene_dir.mkdir(parents=True, exist_ok=True)
     width, height = IMAGE_SIZE
     image = np.full((height, width, 3), (246, 244, 240), dtype=np.uint8)
-    rectangle_pixels = np.rint(_project(GROUND_RECTANGLE, camera)).astype(np.int32)
+    board_corners = _project(GROUND_RECTANGLE, camera)
+    rectangle_pixels = np.rint(board_corners).astype(np.int32)
     cv2.fillConvexPoly(image, rectangle_pixels, (225, 232, 231))
     cv2.polylines(image, [rectangle_pixels], True, (155, 164, 163), 2, cv2.LINE_AA)
 
@@ -120,26 +141,7 @@ def _write_scene(scene_dir, name, camera, target_depth, missing_ids=()):
         if marker_id not in missing_ids:
             _paint_marker(image, marker_id, markers[marker_id], camera, dictionary)
 
-    encoded, buffer = cv2.imencode(".jpg", image, [cv2.IMWRITE_JPEG_QUALITY, 98])
-    if not encoded:
-        raise RuntimeError("OpenCV could not encode the synthetic JPG")
-    # Path.write_bytes also works with Chinese Windows output directory names.
-    (scene_dir / "image.jpg").write_bytes(buffer.tobytes())
-    (scene_dir / "reference.txt").write_text("reference 0.20\n", encoding="utf-8")
-    (scene_dir / "truth.txt").write_text("target 0.30\n", encoding="utf-8")
-    object_rows = [object_id + " " + " ".join(f"{value:.9f}" for value in points.ravel())
-                   for object_id, points in image_objects.items()]
-    (scene_dir / "objects.txt").write_text("\n".join(object_rows) + "\n", encoding="utf-8")
-
-    lines = []
-    for first, second, label in ((0, 1, "h1"), (3, 2, "h1"),
-                                  (0, 3, "h2"), (1, 2, "h2")):
-        lines.append((_project(GROUND_RECTANGLE[[first, second]], camera), label))
-    lines.extend((points, "v") for points in image_objects.values())
-    line_rows = [" ".join(f"{value:.9f}" for value in points.ravel()) + " " + label
-                 for points, label in lines]
-    (scene_dir / "lines.txt").write_text("\n".join(line_rows) + "\n", encoding="utf-8")
-
+    _write_measurement_files(scene_dir, image, image_objects, board_corners)
     _write_json(scene_dir / "rig.json", {
         "dictionary": DICTIONARY_NAME,
         "plane_tag_ids": [0, 1, 2, 3],
@@ -165,6 +167,60 @@ def _write_scene(scene_dir, name, camera, target_depth, missing_ids=()):
         "reference_origin": "Known 0.20 m world-space vertical segment",
         "truth_origin": "Known 0.30 m world-space vertical segment; held out from measurement",
     })
+
+
+def generate_manual_scene(output_dir):
+    """Create a separate unmarked scene for clicking a board and two box edges."""
+    scene_dir = Path(output_dir) / "manual_unmarked"
+    scene_dir.mkdir(parents=True, exist_ok=True)
+    width, height = 1600, 1040
+    camera = _camera(22.0, 21.0, 1.5)
+    camera["position_world_m"] = [-0.82, -1.55, 0.91]
+    camera["intrinsic_matrix"] = [[1760.0, 0.0, width / 2],
+                                  [0.0, 1760.0, 500.0], [0.0, 0.0, 1.0]]
+    board = [[-0.86, 1.10, 0.0], [0.80, 1.10, 0.0],
+             [0.80, 0.12, 0.0], [-0.86, 0.12, 0.0]]
+    board_corners = _project(board, camera)
+    board_pixels = np.rint(board_corners).astype(np.int32)
+    image = np.full((height, width, 3), (240, 239, 233), dtype=np.uint8)
+    cv2.fillConvexPoly(image, board_pixels, (189, 205, 195), cv2.LINE_AA)
+    cv2.polylines(image, [board_pixels], True, (127, 147, 138), 3, cv2.LINE_AA)
+
+    # The camera is ahead of and to the left of both boxes. The visible front,
+    # left, and top faces share the front-left vertical measurement edge.
+    boxes = {
+        "reference": ((-0.56, -0.27), (0.33, 0.57), 0.20,
+                      ((177, 112, 60), (136, 80, 42), (220, 164, 104))),
+        "target": ((0.05, 0.34), (0.52, 0.81), 0.30,
+                   ((79, 127, 208), (63, 95, 163), (132, 183, 239))),
+    }
+    faces = ([0, 2, 6, 4], [1, 0, 4, 5], [4, 6, 7, 5])
+    image_objects, world_objects = {}, {}
+    for role, (xs, ys, box_height, colors) in boxes.items():
+        vertices = np.array([(x, y, z) for z in (0.0, box_height) for x in xs for y in ys])
+        projected = _project(vertices, camera)
+        pixels = np.rint(projected).astype(np.int32)
+        for face, color in zip(faces, colors, strict=True):
+            cv2.fillConvexPoly(image, pixels[face], color, cv2.LINE_AA)
+        image_objects[role] = projected[[0, 4]]
+        world_objects[role] = vertices[[0, 4]].tolist()
+
+    _write_measurement_files(scene_dir, image, image_objects, board_corners)
+    _write_json(scene_dir / "scene.json", {
+        "scene_id": scene_dir.name,
+        "split": "synthetic",
+        "source": "Deterministic pinhole-camera rendering of two solid boxes and an unmarked board",
+        "attribution": "Generated by tools.generate_synthetic; no external photographs",
+        "image_dimensions": {"width": width, "height": height},
+        "orientation_history": [],
+        "resize_history": [],
+        "camera": camera,
+        "world": {"ground_rectangle_m": board, "objects": world_objects},
+        "rendered_marker_ids": [],
+        "reference_origin": "Known 0.20 m world-space vertical segment",
+        "truth_origin": "Known 0.30 m world-space vertical segment; held out from measurement",
+    })
+    return scene_dir
 
 
 def generate_scenes(output_dir):

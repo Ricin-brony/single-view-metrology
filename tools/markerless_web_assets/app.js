@@ -26,13 +26,13 @@ const annotationLayer = get("annotation-layer");
 const loupe = get("annotation-loupe");
 const loupeImage = get("loupe-image");
 const pointNames = [
-  "支撑板第一个角（建议从左上开始）", "顺时针第二个板角", "顺时针第三个板角", "顺时针第四个板角",
+  "水平矩形第一个角（建议从左上开始）", "顺时针第二个角", "顺时针第三个角", "顺时针第四个角",
   "参考物落脚点", "参考物顶点", "待测物落脚点", "待测物顶点",
 ];
 const modes = {
-  aruco: { endpoint: "/api/measure/aruco", description: "上传两盒与全部纸标都清晰可见的照片。" },
-  manual: { endpoint: "/api/measure/manual", description: "在照片上标出支撑板和两件物体的测量点。" },
-  markerless: { endpoint: "/api/measure", description: "用位置和外观描述区分同一支撑面上的两个物体。" },
+  aruco: { endpoint: "/api/measure/aruco", description: "上传两盒与全部纸标都清晰可见的照片。", gallery: "ArUco 演示照片" },
+  manual: { endpoint: "/api/measure/manual", description: "在照片上标出水平矩形和两件物体的顶脚。", gallery: "人工标注演示照片" },
+  markerless: { endpoint: "/api/measure", description: "用位置和外观描述区分同一支撑面上的两个物体。", gallery: "无标记演示照片" },
 };
 
 let photoFile = null;
@@ -77,7 +77,7 @@ function clearResult() {
 
 function setBusy(busy, message = "正在计算高度…") {
   fields.disabled = busy;
-  modeField.disabled = busy;
+  modeField.disabled = busy && activeRequest?.kind !== "sample";
   measureButton.disabled = busy;
   photoInput.disabled = busy;
   changePhoto.disabled = busy;
@@ -127,9 +127,22 @@ function selectPhoto(file, sample = null) {
 }
 
 function updateMode(value) {
+  if (mode !== value && activeRequest?.kind === "sample") {
+    activeRequest.controller.abort();
+    activeRequest = null;
+    setBusy(false);
+  }
   mode = value;
+  if (activeSample && activeSample.mode !== value) {
+    photoInput.value = "";
+    heightInput.value = "";
+    referenceInput.value = "";
+    targetInput.value = "";
+    setPhoto(null);
+  }
   modeField.querySelector(`input[value="${value}"]`).checked = true;
   get("mode-description").textContent = modes[value].description;
+  renderSampleList();
   const markerless = value === "markerless";
   get("reference-field").hidden = !markerless;
   get("target-field").hidden = !markerless;
@@ -144,7 +157,7 @@ function updateMode(value) {
 }
 
 modeField.addEventListener("change", (event) => {
-  if (event.target.name === "mode" && !activeRequest) updateMode(event.target.value);
+  if (event.target.name === "mode" && activeRequest?.kind !== "measurement") updateMode(event.target.value);
 });
 
 photoInput.addEventListener("change", () => {
@@ -415,6 +428,19 @@ photoStage.addEventListener("focus", drawAnnotations);
 photoStage.addEventListener("blur", drawAnnotations);
 new ResizeObserver(drawAnnotations).observe(photoStage);
 
+function renderSampleList() {
+  const items = [...samples.values()].filter((sample) => sample.mode === mode);
+  sampleSelect.replaceChildren(new Option("选择一个样例", ""),
+    ...items.map((sample) => new Option(sample.title, sample.id)));
+  sampleSelect.value = activeSample?.id || "";
+  const label = get("sample-label");
+  label.textContent = modes[mode].gallery;
+  label.hidden = !items.length;
+  sampleSelect.hidden = !items.length;
+  get("sample-empty").hidden = Boolean(items.length);
+  get("sample-picker").hidden = !samples.size;
+}
+
 async function loadSampleList() {
   const response = await fetch("/api/samples");
   if (!response.ok) return;
@@ -424,27 +450,25 @@ async function loadSampleList() {
     if (!sample || typeof sample.id !== "string" || typeof sample.title !== "string"
         || !Object.hasOwn(modes, sample.mode) || samples.has(sample.id)) continue;
     samples.set(sample.id, sample);
-    sampleSelect.add(new Option(sample.title, sample.id));
   }
-  get("sample-picker").hidden = !samples.size;
+  renderSampleList();
 }
 
 sampleSelect.addEventListener("change", async () => {
   const sample = samples.get(sampleSelect.value);
-  if (!sample || activeRequest) {
+  if (!sample || activeRequest || sample.mode !== mode) {
     sampleSelect.value = activeSample?.id || "";
     return;
   }
   showError("");
-  const request = new AbortController();
+  const request = { kind: "sample", controller: new AbortController() };
   activeRequest = request;
   setBusy(true, "正在载入演示照片…");
   try {
-    const response = await fetch(`/samples/${encodeURIComponent(sample.id)}`, { signal: request.signal });
+    const response = await fetch(`/samples/${encodeURIComponent(sample.id)}`, { signal: request.controller.signal });
     if (!response.ok) throw new Error("无法载入这张演示照片。");
     const blob = await response.blob();
-    if (request !== activeRequest) return;
-    updateMode(sample.mode);
+    if (request !== activeRequest || sample.mode !== mode) return;
     heightInput.value = Number.isFinite(sample.reference_height_cm) ? sample.reference_height_cm : "";
     referenceInput.value = typeof sample.reference === "string" ? sample.reference : "";
     targetInput.value = typeof sample.target === "string" ? sample.target : "";
@@ -525,7 +549,7 @@ form.addEventListener("input", () => {
   showError("");
 });
 form.addEventListener("reset", () => {
-  activeRequest?.abort();
+  activeRequest?.controller.abort();
   activeRequest = null;
   setBusy(false);
   photoInput.value = "";
@@ -574,7 +598,7 @@ form.addEventListener("submit", async (event) => {
     };
   }
 
-  const request = new AbortController();
+  const request = { kind: "measurement", controller: new AbortController() };
   activeRequest = request;
   setBusy(true, mode === "aruco" ? "正在识别纸标并计算高度…"
     : mode === "manual" ? "正在根据标注计算高度…" : "正在检测物体并计算高度…");
@@ -585,7 +609,7 @@ form.addEventListener("submit", async (event) => {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ image_base64: encoded, reference_height_cm: height, ...fields }),
-      signal: request.signal,
+      signal: request.controller.signal,
     });
     const payload = await response.json().catch(() => null);
     if (request !== activeRequest) return;
