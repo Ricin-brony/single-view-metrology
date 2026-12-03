@@ -10,6 +10,7 @@ from unittest.mock import patch
 
 from PIL import Image
 
+from tools.generate_synthetic import generate_scenes
 from tools.markerless_web import create_server
 
 
@@ -40,6 +41,12 @@ class MemorySocket:
 
 
 class MarkerlessWebTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        directory = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(directory.cleanup)
+        cls.scenes = generate_scenes(Path(directory.name))
+
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
@@ -90,9 +97,9 @@ class MarkerlessWebTests(unittest.TestCase):
             response.begin()
             return response.status, response.getheader("Content-Type"), response.read()
 
-    def measure_request(self, fields=None, **headers):
+    def measure_request(self, fields=None, *, endpoint="/api/measure", **headers):
         status, _, body = self.request(
-            "POST", "/api/measure", body=json.dumps(self.payload if fields is None else fields).encode(),
+            "POST", endpoint, body=json.dumps(self.payload if fields is None else fields).encode(),
             headers={"Content-Type": "application/json", "Origin": self.origin, **headers},
         )
         return status, json.loads(body)
@@ -177,6 +184,100 @@ class MarkerlessWebTests(unittest.TestCase):
         self.assertEqual(status, 404)
         status, _ = self.measure_request(**{"Content-Type": "text/plain"})
         self.assertEqual(status, 415)
+
+    def test_aruco_uses_the_fixed_rig_and_reports_missing_markers(self):
+        for scene, expected in (("pitched_staggered", "ok"), ("missing_marker", "rejected")):
+            with self.subTest(scene=scene):
+                photo = (self.scenes[scene] / "image.jpg").read_bytes()
+                status, result = self.measure_request({
+                    "image_base64": base64.b64encode(photo).decode("ascii"),
+                    "reference_height_cm": 20,
+                }, endpoint="/api/measure/aruco")
+                self.assertEqual(status, 200)
+                self.assertEqual(result["status"], expected)
+                self.assertEqual(result["record"]["rig"]["dictionary"], "DICT_4X4_50")
+                self.assertTrue(result["overlay_data_url"].startswith("data:image/png;base64,"))
+                if expected == "ok":
+                    self.assertAlmostEqual(result["height_cm"], 29.74, delta=0.05)
+                    self.assertIn("target,", result["heights_csv"])
+                else:
+                    self.assertIsNone(result["height_cm"])
+                    self.assertIn("[7]", result["reason"])
+        self.assertEqual(self.calls, [])
+
+    def test_manual_coordinates_follow_exif_display_orientation(self):
+        scene = self.scenes["pitched_staggered"]
+        stream = BytesIO()
+        with Image.open(scene / "image.jpg") as picture:
+            width, height = picture.size
+            raw = picture.transpose(Image.Transpose.ROTATE_90)
+            exif = raw.getexif()
+            exif[274] = 6  # The displayed photo rotates this stored image clockwise.
+            raw.save(stream, format="JPEG", exif=exif)
+
+        def normalized(x, y):
+            return [float(x) / (width - 1), float(y) / (height - 1)]
+
+        points = {}
+        for row in (scene / "objects.txt").read_text(encoding="utf-8").splitlines():
+            role, bx, by, tx, ty = row.split()
+            points.update({f"{role}_base": normalized(bx, by), f"{role}_top": normalized(tx, ty)})
+        opposite_sides = (scene / "lines.txt").read_text(encoding="utf-8").splitlines()[:2]
+        a, b, c, d, _ = opposite_sides[0].split()
+        e, f, g, h, _ = opposite_sides[1].split()
+        points["board_corners"] = [normalized(a, b), normalized(c, d), normalized(g, h), normalized(e, f)]
+        status, result = self.measure_request({
+            "image_base64": base64.b64encode(stream.getvalue()).decode("ascii"),
+            "reference_height_cm": 20,
+            "points": points,
+        }, endpoint="/api/measure/manual")
+        self.assertEqual(status, 200)
+        self.assertEqual(result["status"], "ok")
+        self.assertAlmostEqual(result["height_cm"], 30, places=5)
+        self.assertEqual((result["record"]["source"]["width"], result["record"]["source"]["height"]), (width, height))
+        image = base64.b64decode(result["overlay_data_url"].partition(",")[2])
+        with Image.open(BytesIO(image)) as overlay:
+            self.assertEqual(overlay.size, (width, height))
+        self.assertEqual(self.calls, [])
+
+    def test_manual_rejects_invalid_points_before_measurement(self):
+        points = {"board_corners": [[.1, .15], [.9, .15], [.9, .85], [.1, .85]],
+                  "reference_base": [.2, .85], "reference_top": [.2, .35],
+                  "target_base": [.8, .8], "target_top": [.8, .25]}
+        for bad in ({"reference_top": [True, .25]}, {"reference_top": [1.05, .25]},
+                    {"reference_top": points["reference_base"]},
+                    {"board_corners": [[.1, .15], [.9, .85], [.9, .15], [.1, .85]]}):
+            with self.subTest(points=bad):
+                status, result = self.measure_request({
+                    "image_base64": self.payload["image_base64"], "reference_height_cm": 20,
+                    "points": {**points, **bad},
+                }, endpoint="/api/measure/manual")
+                self.assertEqual(status, 400)
+                self.assertIn("error", result)
+        self.assertEqual(self.calls, [])
+
+    def test_gallery_serves_only_declared_sample_images(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        gallery = Path(directory.name)
+        (gallery / "figure.png").write_bytes(self.overlay)
+        (gallery / "unlisted.png").write_bytes(self.overlay)
+        manifest = gallery / "manifest.json"
+        sample = {"id": "example-aruco", "filename": "figure.png", "title": "Sample",
+                  "mode": "aruco", "reference_height_cm": 20.0, "truth_height_cm": 30.0}
+        manifest.write_text(json.dumps({"samples": [sample]}), encoding="utf-8")
+        self.server = create_server(self.backend, port=0, samples_dir=gallery)
+        self.addCleanup(self.server.server_close)
+        self.host = f"127.0.0.1:{self.server.server_address[1]}"
+
+        status, _, body = self.request("GET", "/api/samples")
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(body), {"samples": [{k: v for k, v in sample.items() if k != "filename"}]})
+        self.assertEqual(self.request("GET", "/samples/example-aruco"), (200, "image/png", self.overlay))
+        self.assertEqual(self.request("GET", "/samples/unlisted")[0], 404)
+        self.assertEqual(self.request("GET", "/samples/../unlisted.png")[0], 404)
+        manifest.write_text(json.dumps({"samples": [{**sample, "filename": "../figure.png"}]}), encoding="utf-8")
+        self.assertEqual(self.request("GET", "/samples/example-aruco")[0], 404)
 
 
 if __name__ == "__main__":

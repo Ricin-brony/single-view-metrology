@@ -27,7 +27,7 @@ body {
 }
 
 h1, h2, p { margin: 0; }
-button, input { font: inherit; }
+button, input, select { font: inherit; }
 button, .upload-button { cursor: pointer; }
 
 .container { width: min(100% - 64px, 1440px); margin-inline: auto; }
@@ -59,7 +59,6 @@ button, .upload-button { cursor: pointer; }
 }
 .brand-mark::before { left: 16px; height: 25px; }
 .brand-mark::after { right: 15px; height: 17px; }
-.eyebrow { color: var(--secondary); font-size: 12px; letter-spacing: .1em; }
 h1 { font-size: 25px; line-height: 1.2; font-weight: 720; letter-spacing: .015em; }
 
 .local-status {
@@ -92,6 +91,41 @@ h1 { font-size: 25px; line-height: 1.2; font-weight: 720; letter-spacing: .015em
   border-radius: 17px;
   box-shadow: 0 4px 13px #152d1c07;
 }
+.mode-selector {
+  grid-column: 1 / -1;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 5px;
+  padding: 5px;
+  justify-self: start;
+  min-width: min(100%, 410px);
+  border-radius: 12px;
+}
+.mode-option { display: grid; position: relative; min-width: 0; }
+.mode-option input {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  opacity: 0;
+}
+.mode-option > span {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-wrap: wrap;
+  gap: 2px 6px;
+  padding: 9px 8px;
+  min-height: 40px;
+  border-radius: 8px;
+  color: var(--secondary);
+  cursor: pointer;
+  font-size: 14px;
+  font-weight: 650;
+  text-align: center;
+}
+.mode-option input:checked + span { color: #fff; background: var(--green); }
+.mode-option input:disabled + span { cursor: default; opacity: .7; }
+.mode-option input:focus-visible + span { outline: 2px solid var(--focus); outline-offset: 2px; }
+.mode-note { font-size: 11px; font-weight: 500; opacity: .85; }
 h2 { font-size: 18px; line-height: 1.35; font-weight: 680; }
 .photo-panel { padding: 16px; }
 .panel-bar, .photo-footer, .result-header {
@@ -101,6 +135,28 @@ h2 { font-size: 18px; line-height: 1.35; font-weight: 680; }
   gap: 14px;
 }
 .panel-bar { min-height: 36px; margin: 0 2px 12px; }
+.sample-picker {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  align-items: center;
+  gap: 5px 12px;
+  margin: 0 2px 12px;
+  color: var(--secondary);
+  font-size: 13px;
+}
+.sample-picker label { font-weight: 650; }
+.sample-picker select {
+  width: 100%;
+  min-width: 0;
+  min-height: 42px;
+  padding: 6px 10px;
+  border: 1px solid #bfcfc4;
+  border-radius: 8px;
+  background: #fbfdfb;
+  color: var(--ink);
+  text-overflow: ellipsis;
+}
+.sample-picker p { grid-column: 1 / -1; }
 .view-switch {
   display: flex;
   gap: 4px;
@@ -178,7 +234,38 @@ h2 { font-size: 18px; line-height: 1.35; font-weight: 680; }
   width: 100%;
   height: 100%;
   object-fit: contain;
+  image-orientation: from-image;
 }
+.photo-stage.is-annotating .photo-preview { cursor: crosshair; }
+.photo-stage:focus-visible { outline: 3px solid var(--focus); outline-offset: 3px; }
+.annotation-layer { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }
+.annotation-loupe {
+  position: absolute;
+  top: 10px;
+  left: 10px;
+  width: clamp(105px, 24%, 176px);
+  aspect-ratio: 1;
+  overflow: hidden;
+  border: 2px solid #f5fbf6;
+  border-radius: 9px;
+  background: #15251f;
+  box-shadow: 0 3px 12px #08120cc0;
+  pointer-events: none;
+}
+.annotation-loupe.loupe-right { left: auto; right: 10px; }
+.annotation-loupe img { position: absolute; left: 50%; top: 50%; max-width: none; image-orientation: from-image; }
+.annotation-loupe::before, .annotation-loupe::after {
+  position: absolute;
+  z-index: 1;
+  top: 50%;
+  left: 50%;
+  transform: translate(-50%, -50%);
+  content: "";
+  background: #fff;
+  box-shadow: 0 0 2px 1px #14231d;
+}
+.annotation-loupe::before { width: 18px; height: 1px; }
+.annotation-loupe::after { width: 1px; height: 18px; }
 
 .photo-footer { padding: 10px 1px 0; }
 .file-info { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 12px; min-width: 0; }
@@ -223,6 +310,29 @@ fieldset { display: grid; gap: 17px; min-width: 0; padding: 0; margin: 0; border
   color: var(--secondary);
   pointer-events: none;
 }
+.mode-help, .annotation-controls {
+  margin-top: 14px;
+  padding: 11px 12px;
+  border-radius: 8px;
+  background: #f1f6f2;
+  color: var(--secondary);
+  font-size: 13px;
+}
+.mode-help summary { color: var(--green-dark); font-weight: 650; cursor: pointer; }
+.mode-help p, .annotation-controls > p + p { margin-top: 6px; }
+.annotation-prompt {
+  margin: 0 0 10px;
+  padding: 8px 12px;
+  border-radius: 8px;
+  background: #e9f3eb;
+  color: var(--green-dark);
+  font-size: 14px;
+  font-weight: 700;
+}
+.annotation-keys { font-size: 12px; }
+.annotation-actions.form-actions { margin-top: 9px; }
+.annotation-actions .button { flex: 1; min-height: 36px; padding: 5px 8px; border-color: #d2e0d6; font-size: 13px; }
+.annotation-actions #toggle-loupe[aria-pressed="true"] { color: #fff; background: var(--green); }
 .form-actions, .download-actions { display: flex; flex-wrap: wrap; gap: 9px; }
 .form-actions { margin-top: 23px; }
 .button {
@@ -245,7 +355,7 @@ fieldset { display: grid; gap: 17px; min-width: 0; padding: 0; margin: 0; border
 .upload-button { background: #dcefe2; color: #153f2b; }
 .upload-button:hover { background: #c7e9d3; }
 .button:disabled, .switch-button:disabled { cursor: default; opacity: .63; }
-:where(button, input):focus-visible, #photo-input:focus-visible + .photo-stage .upload-button {
+:where(button, input, select, summary):focus-visible, #photo-input:focus-visible + .photo-stage .upload-button {
   outline: 3px solid var(--focus);
   outline-offset: 3px;
 }
@@ -322,6 +432,7 @@ fieldset { display: grid; gap: 17px; min-width: 0; padding: 0; margin: 0; border
   .container { width: min(100% - 36px, 720px); }
   .workspace { grid-template-columns: minmax(0, 1fr); padding-top: 20px; }
   .photo-stage { height: clamp(270px, 48vh, 520px); }
+  .mode-selector { justify-self: stretch; }
 }
 @media (max-width: 420px) {
   .container { width: calc(100% - 24px); }
@@ -332,4 +443,5 @@ fieldset { display: grid; gap: 17px; min-width: 0; padding: 0; margin: 0; border
   .panel-bar { gap: 5px; }
   .switch-button { padding-inline: 8px; }
 }
+@media (pointer: coarse) { .annotation-keys { display: none; } }
 @media (prefers-reduced-motion: reduce) { .spinner { animation: none; } }
