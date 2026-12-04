@@ -1,29 +1,75 @@
-# December 10 project introduction
+# 12 月 10 日 Pre 交接
 
-One member presents the project in up to five minutes. Use one example image and a simple overlay to explain the idea. Submit the slide file to Moodle as required by the course.
+## 可以直接发给队友
 
-## Team and question
+> 军威，Pre 可以以 **Single-View Height Measurement using a Known Reference** 为题。开头交代两个人的分工，再用一张图讲清楚我们解决的问题。同样高的物体放得远一些，照片里就会变矮。我们输入一张照片和一件同面参照物的真实高度，用水平面的消失线和相机里的竖直方向把参考尺度移到目标位置。
+>
+> 讲实现时用一张流程图放三个入口。纸标自动从八个 ArUco 角点取几何量，人工模式用矩形和两个物体的同棱顶脚，无标记模式用 Grounding DINO 选物、SAM 2.1 分割，再判断顶脚、方向和两件物体是否同面。三个入口共用一个测高算法，界面也能直接显示叠图、读数或拒测原因。
+>
+> PPT 的结果页先放同一对纸箱在三个前后位置的对照。目标用尺量是 30.76 cm，纸标估计在 30.871–30.927 cm 之间。同一组端点直接用像素比，读数跨度 29.27 mm，透视校正后跨度只有 0.57 mm。这一页负责讲原理和对照条件。再放一页书、瓶、罐的照片和尺量值。三类各两张，人工点选六张都能出数，4 张误差在 2 cm 以内，绝对相对误差中位数 8.20%。这页讲我们已经扩展到别的物体，并且知道误差从哪里来。
+>
+> 最后讲无标记和公开数据。白板纸箱开发图的自动结果是 13/20；三类实拍各抽一张，成功匹配物体，端点不足时都拒测。公开数据可以挑两例讲：YCB-V 番茄汤罐用人工参照棱、SAM 罐体和深度方向辅助，101.70 mm 对模型 102.04 mm；PhoCaL 用模型位姿和深度分别验证盒、瓶、罐，也能看出方向和遮挡怎样影响结果。把完整类别验收、个体和场景分组、成功率和误差指标放在最后一页。现场建议带上原理动画、一张成功叠图、一张缺标或遮脚图，照片与输出提前保存好，五分钟内可以直接切图讲。
 
-Introduce both team members and their proposed roles. State the question in plain language: can we estimate the height of a vertical object in a photograph if a second object's actual height is known?
+## 六页主讲稿
 
-## Example and method
+指南要求每组一人，最多五分钟。内容覆盖成员和分工、研究题目、数据准备和基础方法、实验做法、预期成果及评价与可视化。项目记录确认 12 月 10 日作项目介绍。提交通知列出的 Moodle PPT 窗口为 12 月 7 日 00:00 至 12 月 13 日 00:00，平台钟面时间以活动页为准。
 
-Use the annotated near-position photo from the three-position retake. Point out the small box measured at **20.58 cm**, the large box measured at **30.76 cm**, and the ground-plane vanishing line. The program uses the small box to set the scale. As the large box moves, its apparent height in pixels changes. The vanishing geometry transfers the reference scale to the large box's position.
+| 页／时长 | 标题 | 建议放进 PPT 的内容 |
+| --- | --- | --- |
+| 1 · 30 秒 | 单张照片里的高度怎么量？ | 题目、两位成员、分工、一个近大远小的例子。说明输入是一张照片、一个参照高度，输出是目标高度与标注图。 |
+| 2 · 45 秒 | 把参考尺度移到目标脚边 | 动画截一帧或用实拍叠图。指两组水平平行边形成的消失点、消失线、竖直消失点及等高点 Q。说明共面、直立、顶脚对应。公式放备页。 |
+| 3 · 45 秒 | 三个输入入口，一套几何 | ArUco、人工和无标记三列。在无标记列写文字选物 → SAM 分割 → 顶脚 → 方向与支撑面 → 高度或拒测。给一张网页截图或实拍叠图。 |
+| 4 · 55 秒 | 同一实物前后挪动的对照 | 放下方三行表，标注卷尺目标 30.76 cm。用 **0.57 mm vs 29.27 mm** 解释透视稳定性。可顺带给出一次真实缺标拒测。 |
+| 5 · 65 秒 | 从纸箱扩展到书、瓶、罐 | 三个剪裁图加人工测量表，说明书棱、瓶脚和罐沿为何各自困难。公开数据画一张简图，展示有标定的 YCB-V／PhoCaL 如何拆解方向和端点误差，选一句 101.70 mm 的辅助结果。 |
+| 6 · 45 秒 | 怎样判断测高方案能交付 | 合成真值、实拍独立尺量、公开标定三种数据来源。展示正确出数率、绝对误差、相对误差中位数、遮挡和同面拒测。总结目前有哪种演示可用、三类完整验收还需什么证据。 |
 
-Show the automatic flow in one diagram. The program detects the printed tags, derives the ground directions and the two pairs of object endpoints, and returns a height and a geometric overlay. If a required tag cannot be detected, it reports the tag ID and rejects the measurement. Manual mode accepts annotated endpoints and lines for an unmarked image.
+建议在 GitHub README 与最终报告中使用同一套图和术语。组内按实际贡献调整口头分工。现有分工表列为刘军威负责射影几何、消失点估计和测高流程，许彦熙负责场景布置、实物测量、像素比例对照和实验评估，两人一起完成复现和报告。[项目 README](../README.md#分工与展示) · [英文报告提纲](report_map.md)
 
-## Measured example for one slide
+## 主讲页可直接复制的数字
 
-| Large-box position | Automatic geometry | Direct pixel ratio |
+### 透视对照
+
+| 大箱位置 | 纸标几何 | 同一批检测端点的像素比 |
 | --- | ---: | ---: |
-| Front faces aligned | 30.871 cm | 32.138 cm |
-| About 3.9 cm closer | 30.887 cm | 33.634 cm |
-| About 4.4 cm farther | 30.927 cm | 30.708 cm |
+| 前脸对齐 | 30.871 cm | 32.138 cm |
+| 约向相机近 3.9 cm | 30.887 cm | 33.634 cm |
+| 约离相机远 4.4 cm | 30.927 cm | 30.708 cm |
 
-Both methods use the same detected endpoints. The spread across the three estimates was **0.57 mm** for automatic geometry and **29.27 mm** for direct pixel ratios. At the farther position, the pixel estimate was closer to the tape reading. Use the table to explain how the two methods respond to a depth change in this scene. The positions were estimated from the board tags.
+参考箱 **20.58 cm**，目标卷尺 **30.76 cm**。三位置的跨度分别为 **0.57 mm** 与 **29.27 mm**。远位的像素比恰好比几何读数更接近卷尺，因此重点讲三位置整体稳定性。6 次含重拍的纸标自动读数为 **5/6**，成功图的绝对相对误差中位数 **0.36%**，最大绝对误差 **1.67 mm**，拒测图缺参考脚标 ID 4。另一组同场复拍的纸标成功数为 13/13，可作备页。[数据与三方法表](report_map.md#current-captured-image-evidence)
 
-The near-position overlay is available locally at `results/recalculation/20.58-30.76/acceptance/runs/005-a5/auto/overlay.png`. The recalculated values come from `results/recalculation/20.58-30.76/acceptance/same-detected-endpoints.csv`.
+### 三类实拍
 
-## How the result will be evaluated
+| 目标 | 卷尺 | 两张人工读数 | 一句说明 |
+| --- | ---: | --- | --- |
+| 立放书本 | 27.74 cm | 30.18、30.02 cm | 同一书棱便于点，但平面方向偏差仍会传到高度。 |
+| 白色收口瓶 | 13.05 cm | 14.31、13.80 cm | 可见前缘和底面中心难以对齐。 |
+| 直壁圆罐 | 13.30 cm | 14.34、14.39 cm | 卷边和反光会影响选哪两个端点。 |
 
-In the six attempts with the same two boxes, including retakes, five produced an automatic estimate (83.3%). In the remaining attempt, the detector missed the reference foot tag, ID 4. Among the five successful estimates, the median absolute relative error was 0.36%. These counts cover this particular setup. The report also records a manual-annotation comparison on the three depth positions. [Report evidence](report_map.md#comparison-with-manual-annotation)
+原始人工结果六张均出数，四张在 **2 cm** 内。事后换成白板边及 EXIF 标称焦距方向的结果属于诊断，可以放问答。正式三类验收设计为每种模式 24 张可测图加 4 张无效图，这六张属于试拍。无标记端到端另选 07、09、12 三图，三张都通过选物，三张都在端点阶段拒测。[实拍口径与逐图结果](public_data_progress.md#书收口瓶和圆罐实拍)
+
+### 公开数据与模型备页
+
+- **书**：VGMDataset 同一本 28.7 cm 硬壳书有 13 个视角。可用来检查薄边和相机方向。按相机高度或元数据距离做的读数带有各自假设。
+- **瓶**：从 YCB-V 的匹配成功和端点拒测讲检测与测量是两步。PhoCaL 柔顺剂瓶模型高 27.03 cm，两个用模型端点和深度方向的对照为 26.77、26.89 cm。
+- **罐**：YCB-V 以人工盒棱、已知内参、独立深度方向和 SAM 罐体端点得到 101.70 mm，模型值 102.04 mm。以这个组合示范分开验证参照和目标。用 HOPE 的挡脚罐、跨层或横放场景解释为什么系统需要保留拒测。
+- **训练**：既有实验用合成、HOPE、Objectron 学习盒体端点与可见性。有一条线检出不等于顶脚都对齐。两个旧权重在新冻结 HOPE 可见样本上均未产出合格端点。要汇报覆盖、错边和拒测，而不是只放一张最好看的截图。
+- **后续评价**：先按物体和场景归组，再在每组记录可测图出数率、每类误差、无效图拒测。资料有限时保留实际分母，明示使用人工框、独立方向或模型端点的对照条件。[公开图与训练证据](public_data_progress.md#已使用的公开数据)
+
+## 图片与课堂备用
+
+| 用途 | 位置 |
+| --- | --- |
+| 尺度转移原理 | [动画](assets/single-view-geometry.gif) · [离线交互 HTML](assets/single-view-geometry.html) |
+| 实拍成功图 | 开发机 `results/recalculation/20.58-30.76/acceptance/runs/005-a5/auto/overlay.png` |
+| 纸标缺失拒测 | 开发机 `results/recalculation/20.58-30.76/acceptance/runs/002-a2/auto/overlay.png` |
+| 书、瓶、罐并排 | 开发机 `results/object-category-acceptance/2026-12-04-pilot/manual/replay/` 下 07、09、12 的 `overlay.png` |
+| 无标记通过与拒测 | 白板纸箱 `take-02` 的网页示例，以及 `results/public-data-plan/pilot-stock/07/run.json` 对应的端点拒测 |
+| 公开标定图 | 开发机 `results/public-data-plan/straight-edge/visual/000050-001874-frozen.png`，标出远侧参照棱及阴影 |
+
+开发机从仓库根目录启动本地网页，使用已缓存模型和样例。来不及处理现场环境时，直接在 PPT 放叠图，或跑 NumPy／OpenCV 合成示例。
+
+```powershell
+& .\results\markerless-runtime\.venv\Scripts\python.exe -m tools.markerless_web
+```
+
+网页打开 `http://127.0.0.1:8765/`。新克隆的环境可按 README 安装基础依赖和生成示例。项目 GitHub 地址供课件和英文报告使用。最终报告按课程模板做英文 PDF，文件名包含两位组员的中文姓名和学号，摘要最后一行放项目 GitHub URL。提交通知列出的报告截止时间为 2027 年 1 月 5 日 23:59。[离线运行和合成示例](../README.md#快速开始与现场演示) · [项目 GitHub](https://github.com/Ricin-brony/single-view-metrology)

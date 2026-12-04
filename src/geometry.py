@@ -123,16 +123,17 @@ def _height_factor(vertical, horizon, base, top, name):
     sine = abs(span[0] * direction[1] - span[1] * direction[0]) / (span_length * direction_length)
     if sine > math.sin(_VERTICAL_ANGLE):
         raise ValueError(f"{name} endpoints violate the vertical direction (over 2 degrees)")
-
-    base_cross_top = np.cross(base, top)
-    vertical_cross_top = np.cross(vertical, top)
-    denominator = float(np.dot(vertical_cross_top, vertical_cross_top))
-    if denominator <= _EPS**2 * float(np.dot(top, top)):
+    # Measure the span along the vertical ray in pixel space. A small
+    # sideways offset then has no effect, even when the pixel origin moves.
+    along = float(np.dot(span, direction / direction_length))
+    denominator = direction_length - along * vertical[2]
+    if (np.linalg.norm(np.cross(vertical, top)) <= _EPS * np.linalg.norm(top)
+            or abs(denominator) <= _EPS * direction_length):
         raise ValueError(f"{name} top is at or too close to the vertical vanishing point")
-    lam = -float(np.dot(base_cross_top, vertical_cross_top)) / denominator
-    # b + lambda*v is a positive multiple of t for two visible endpoints.
-    if 1.0 + lam * vertical[2] <= _EPS:
+    # b + lambda*v must have positive depth at the projected top.
+    if direction_length / denominator <= _EPS:
         raise ValueError(f"{name} endpoints cross the camera projection plane")
+    lam = along / denominator
     factor = lam / ground_distance
     if not math.isfinite(factor) or factor == 0:
         raise ValueError(f"{name} has a degenerate height factor")

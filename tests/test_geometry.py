@@ -108,11 +108,39 @@ class GeometryTests(unittest.TestCase):
             geometry.estimate_height(vertical * -5, horizon * 11, scaled_reference, scaled_target), 3.0, places=8
         )
 
+    def test_height_is_invariant_to_pixel_origin_with_off_axis_top(self):
+        offset = np.array([1200.0, -850.0])
+        for pitch in (0, 18):
+            with self.subTest(pitch=pitch):
+                vertical, horizon, reference, (base, top) = camera_scene(pitch, 23)
+                span = top - base
+                perpendicular = np.array([-span[1], span[0]]) / np.linalg.norm(span)
+                noisy_top = top + 2 * perpendicular
+                original = geometry.estimate_height(vertical, horizon, reference, (base, noisy_top))
+
+                shifted_vertical = np.r_[vertical[:2] + offset * vertical[2], vertical[2]]
+                shifted_horizon = np.r_[horizon[:2], horizon[2] - np.dot(horizon[:2], offset)]
+                shifted_reference = (reference[0] + offset, reference[1] + offset, reference[2])
+                shifted = geometry.estimate_height(
+                    shifted_vertical, shifted_horizon, shifted_reference, (base + offset, noisy_top + offset)
+                )
+                self.assertAlmostEqual(original, shifted, places=8)
+                self.assertAlmostEqual(original, 1.5, places=8)
+
     def test_height_rejects_wrong_orientation_and_inconsistent_vertical(self):
         reference = ([160, 350], [160, 250], 1.0)
         for target in [([350, 250], [350, 300]), ([350, 250], [450, 175]), ([350, 250], [350, 250])]:
             with self.subTest(target=target), self.assertRaises(ValueError):
                 geometry.estimate_height([0, 1, 0], [0, 1, -150], reference, target)
+
+    def test_height_rejects_near_and_beyond_finite_vertical_vanishing_point(self):
+        reference = ([100, 400], [75, 550], 1.0)
+        for top, message in [
+            ([0, 999.9999999], "too close to the vertical vanishing point"),
+            ([0, 1001], "cross the camera projection plane"),
+        ]:
+            with self.subTest(top=top), self.assertRaisesRegex(ValueError, message):
+                geometry.estimate_height([0, 1000, 1], [0, 1, 0], reference, ([0, 600], top))
 
     def test_height_rejects_horizon_base_and_direction_in_ground(self):
         reference = ([160, 350], [160, 250], 1.0)
